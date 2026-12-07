@@ -7296,9 +7296,10 @@ _CONFIG = {
         usage_refresh.SETTING, usage_refresh.enabled,
         "run Claude Code's own /usage now and then, to keep figures fresh"
         " when it isn't running",
-        ("The bridge will run `claude -p /usage` about every 25 minutes when",
-         "nothing else has fresh figures and someone is at the computer. It",
-         "sends no messages and uses no quota."),
+        ("The bridge will run `claude -p /usage` about every 10 minutes when",
+         "nothing else has fresh figures and someone is at the computer, and",
+         "soon after each Claude turn ends. It sends no messages and uses no",
+         "quota."),
         ("The bridge will not run Claude Code.",)),
     # On unless turned off (desktop_chat_activity.DEFAULT_ON). The on-text
     # says what is read because the watcher looks inside Desktop's own data
