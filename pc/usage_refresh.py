@@ -46,21 +46,59 @@ from . import idle as idle_probe
 SETTING = "usage-refresh"
 
 FRESH_SOURCE_S = 15 * 60
+# The timer's spacing, for the cache's age and between two of its runs. Was
+# 25 minutes; at 10 a desk whose only source is this refresh (an account on
+# which Claude Desktop writes no five-hour record, PR #36) sees the dial at
+# most 10 minutes behind while someone is at the computer, at no cost: every
+# run is the zero-turn, zero-cost /usage the judge checks.
 REFRESH_AFTER_S = 10 * 60
-# A Claude turn that has just ended (a Stop hook event) is proof that Claude is
-# in use and that the figure moved: RefreshWatch.poke asks for /usage about
-# POKE_DELAY_S after it, whatever the cache's age and any other source say
-# (FRESH_SOURCE_S, REFRESH_AFTER_S), but never twice inside POKE_MIN_S, however
-# many sessions are running: the floor is read from the one last_run_at in
-# the state file, which every session's poke shares. A poke that cannot run
-# yet (inside the floor, a board that is not answering) waits POKE_TTL_S for
-# it and then goes; a run that is made, for any reason, clears it.
+# A Claude Code turn that has just ended (Stop or StopFailure in a session's
+# slot, or the session's <sid>.ended) asks for /usage about POKE_DELAY_S
+# after it (RefreshWatch.poke, poke_due): past REFRESH_AFTER_S and the idle
+# reading, but not past another source -- a status line written since that
+# Stop already shows the figure, so the run is skipped and the refresh stays
+# a fallback (docs/plans/usage-refresh.md, Risks).
+#
+# Never twice inside POKE_MIN_S, however many sessions are running: the floor
+# is the one last_run_at in the state file, which every session shares.
+# Measured on macOS 2026-12-07 (Claude Code 2.1.337): with the floor clear, a
+# turn's end to the run's start was 6 s and to `usage refresh ran` 15 s; held
+# by a run 2 minutes before, the turn's end to `usage refresh ran` was 40 s.
 POKE_MIN_S = 120
+# How far before a turn's Stop another source's reading still counts as
+# showing that turn. Claude Code redraws its status line when a new assistant
+# message arrives, debounced 300 ms (code.claude.com/docs/en/statusline,
+# "When the status line updates"), so the redraw for a turn's last message
+# can land just before its Stop rather than after it; and the shim stamps
+# the Stop in whole seconds (`date +%s`). A terminal session's own redraw
+# then still holds its turn's run off. Not measured on a terminal desk.
+POKE_SOURCE_SLACK_S = 10
+# A moment for the turn's own usage to be counted before /usage asks; with it,
+# the live check above moved the cache on the first try.
 POKE_DELAY_S = 5
+# How long a pending run waits for its guards (the floor, a board answering)
+# after the newest Stop it holds, then goes, with a line in the log. Two and a
+# half floors: a run held by the floor still gets its turn.
 POKE_TTL_S = 300
-POKE_RETRY_S = 5
-# How often the watch's thread looks at the hook slots for a Stop.
+# How often a pending run that a guard other than the floor held is looked at
+# again. The floor itself is waited out exactly. One look a second for
+# POKE_TTL_S was about 290 ticks per turn (review of PR #36).
+POKE_RETRY_S = 30
+# How often the watch's thread looks at the hook slots: a listdir and a few
+# files of under 100 bytes, and only while the setting is on.
 POKE_SCAN_S = 1.0
+# Claude Code reuses a recent /usage answer instead of asking again: a run a
+# minute after another did not rewrite cachedUsageUtilization, one 5 minutes
+# later did (docs/plans/usage-refresh.md, Task 0, Claude Code 2.1.318). A run
+# whose cache did not move while the cache was younger than this is
+# inconclusive, not a failure, and a pending run is tried once more when the
+# cache reaches this age.
+USAGE_REUSE_S = 5 * 60
+# The events of a turn that ended, as the hook shim writes them into a slot
+# ($1 of tools/blink-hook.sh, registered by pc/install_hooks.HOOK_EVENTS).
+# StopFailure runs instead of Stop when a turn dies on an API error, the
+# rate limit among them: exactly when the dial should move.
+TURN_END_EVENTS = ("Stop", "StopFailure")
 ASK_EVERY_S = 24 * 3600
 ASK_AT_MOST = 3
 IDLE_LIMIT_S = 30 * 60
@@ -73,7 +111,10 @@ GIVE_UP_S = 24 * 3600
 # at the desk, one on Monday morning before the network was up -- and the
 # refresh turned itself off with "/login" advice that fitted neither
 # (/code-review max of feat/usage-refresh, V12). Six runs span at least
-# 3 h 50 m: three at the REFRESH_AFTER_S spacing, then the hourly backoff.
+# 3 h 20 m on the timer: two REFRESH_AFTER_S gaps (runs 1 to 3), then three
+# hourly BACKOFF_S gaps (runs 3 to 6). Runs after a turn space the first two
+# by POKE_MIN_S, about 3 h 4 m. The day of GIVE_UP_S is the longer of the two
+# and still decides.
 GIVE_UP_AFTER = 6
 TICK_S = 60
 
@@ -492,26 +533,40 @@ def due(now, *, enabled, native, board_alive, idle_s, cache_at, other_at,
         and now - state.last_run_at >= spacing(state))
 
 
-def poke_due(now, *, enabled, native, board_alive, state, poke_at,
-             **_not_asked):
-    """Whether a poke (a Stop seen at `poke_at`) may run /usage now.
+def poke_gap(state):
+    """The floor between a run and a run after a turn: POKE_MIN_S, or the
+    hourly BACKOFF_S once a streak of failures has reached BACKOFF_AFTER."""
+    return BACKOFF_S if state.fails >= BACKOFF_AFTER else POKE_MIN_S
 
-    The same guards as due() except the ones a turn answers for itself: no
-    FRESH_SOURCE_S, no REFRESH_AFTER_S on the cache, no idle reading and no
-    "another source was active" rule -- a Stop is itself proof that Claude
-    is in use, so three sessions working while the owner is away from the
-    computer still move the dial. Kept: enabled, native, a board that is
-    answering, no off_reason, and the floor between two runs: POKE_MIN_S, or
-    BACKOFF_S once fails >= BACKOFF_AFTER. The keyword arguments due() takes
-    that do not matter here (idle_s, other_at, cache_at) are accepted and
-    ignored, so one `ask` dict serves both."""
-    if poke_at is None or now - poke_at < POKE_DELAY_S:
+
+def poke_due(now, *, enabled, native, board_alive, state, poke_at,
+             due_at=None, other_at=None, **_not_asked):
+    """Whether a run after a turn may ask /usage now. `poke_at` is the time
+    of the newest Stop the pending run holds; `due_at` when it may first
+    run, POKE_DELAY_S after its first Stop when not given.
+
+    No REFRESH_AFTER_S on the cache and no idle reading: a turn that just
+    ended shows Claude Code is in use even with nobody at the desk, as on a
+    desk whose sessions run unattended. Not past another source: a status
+    line or any other Claude reading at or after that Stop (`other_at`),
+    less POKE_SOURCE_SLACK_S, already shows the figure, so nothing runs --
+    only sessions that never draw one (Claude Desktop's Code tab,
+    `claude -p`) trigger a run. Kept
+    from due(): enabled, native, a board that is answering, no off_reason,
+    and the floor between two runs (poke_gap). `idle_s` and `cache_at`,
+    which due() takes, are accepted and ignored, so one `ask` dict serves
+    both."""
+    if poke_at is None:
         return False
-    gap = BACKOFF_S if state.fails >= BACKOFF_AFTER else POKE_MIN_S
+    if due_at is None:
+        due_at = poke_at + POKE_DELAY_S
+    other_at = _seen_at(now, other_at)
     return bool(
-        enabled and native and board_alive
+        now >= due_at
+        and enabled and native and board_alive
         and state.off_reason == ""
-        and now - state.last_run_at >= gap)
+        and (other_at is None or other_at < poke_at - POKE_SOURCE_SLACK_S)
+        and now - state.last_run_at >= poke_gap(state))
 
 
 # --- asking on the board -----------------------------------------------------
@@ -903,7 +958,8 @@ class RefreshWatch:
     (config_view), `other_at()` the newest other Claude reading, `home()`
     the claude_home record (a WSL one is never run).
 
-    Log lines are exactly: usage refresh ran / skipped / failed (exit N) /
+    Log lines are exactly: usage refresh ran / skipped / skipped (answer
+    reused) / skipped (turn not refreshed in time) / failed (exit N) /
     failed (timeout) / off (cost) / off (failing), and "failed (<type>)"
     for an exception, by type alone. Never the answer, a figure or any of
     stdout: the answer holds the person's usage."""
@@ -935,91 +991,165 @@ class RefreshWatch:
         st = load_state(blink_home)
         self._proven = (None if st.proven_start is None
                         else (st.proven_start, st.proven_fetched))
-        # When a Stop was last seen and not yet answered by a run (poke), the
-        # earliest time a look at it may be tried again, and what scan_stops
-        # saw last (None before the first look, which only takes a baseline).
+        # The run after a turn that is waiting (poke): None, or a Pending.
+        # `_poke_try_at` is the earliest the next look at it may be made,
+        # set by the look itself (_poke_claim), so a run held by a guard is
+        # not looked at every second. `_stops_seen` is what scan_stops saw
+        # last: None before the first look, which only takes a baseline.
+        # `_scan_dir` is the state folder the last tick found the setting on
+        # for; None while it is off, which stops the scan.
         self._poke_lock = threading.Lock()
-        self._poke_at = None
+        self._pending = None
         self._poke_try_at = 0.0
         self._stops_seen = None
+        self._scan_dir = None
+        self._mono = time.monotonic
+        self._sleep = time.sleep
 
-    def poke(self, now=None):
-        """A Claude turn ended at `now`: ask for /usage POKE_DELAY_S later,
-        if the guards of poke_due allow. Any number of sessions share the one
-        pending poke and the one POKE_MIN_S floor. Never blocks and never
-        raises: the caller may be any thread."""
+    @dataclass
+    class Pending:
+        first: float        # the first Stop it holds
+        last: float         # the newest Stop it holds (poke_due, the TTL)
+        due: float          # when it may first run; a new Stop never moves it
+        retried: bool = False   # already put back once for a reused answer
+
+    def poke(self, stop_at=None):
+        """A Claude Code turn ended at `stop_at`: a run POKE_DELAY_S later,
+        if poke_due allows. Every session shares the one pending run and
+        the one POKE_MIN_S floor. A Stop while one is pending is added to
+        it and never postpones it. Never blocks and never raises: the caller
+        may be any thread."""
         try:
-            now = self._now() if now is None else now
+            at = self._now() if stop_at is None else stop_at
             with self._poke_lock:
-                p = self._poke_at
-                self._poke_at = now if p is None else max(p, now)
-                self._poke_try_at = 0.0
-        except Exception:
-            pass
+                p = self._pending
+                if p is None:
+                    self._pending = self.Pending(at, at, at + POKE_DELAY_S)
+                    self._poke_try_at = 0.0
+                else:
+                    p.first = min(p.first, at)
+                    p.last = max(p.last, at)
+        except Exception as e:
+            self._say_failure(type(e).__name__)
 
-    def _poke_ripe(self, now):
-        """The pending poke's time when it is old enough to try and not
-        tried a moment ago, else None. One older than POKE_TTL_S is dropped."""
+    def _poke_expired(self, now):
+        """Drop a pending run whose newest Stop is older than POKE_TTL_S,
+        and say so once. Caller holds the lock."""
+        p = self._pending
+        if p is not None and now - p.last > POKE_TTL_S:
+            self._pending = None
+            if self._said != "expired":
+                self._said = "expired"
+                print("usage refresh skipped (turn not refreshed in time)",
+                      file=sys.stderr)
+            return True
+        return False
+
+    def _poke_ready(self, now):
+        """Whether a pending run is due to be looked at: for _run, which
+        then ticks. Does not claim the look; _tick does (_poke_claim)."""
         with self._poke_lock:
-            p = self._poke_at
-            if p is None:
+            if self._poke_expired(now):
+                return False
+            p = self._pending
+            return (p is not None and now >= p.due
+                    and now >= self._poke_try_at)
+
+    def _poke_claim(self, now):
+        """The pending run (a copy) when it is due to be looked at now, and
+        the next look put off by POKE_RETRY_S; else None. Set here, before
+        any of _tick's early returns, so a run some guard holds is not
+        looked at every POKE_SCAN_S."""
+        with self._poke_lock:
+            if self._poke_expired(now):
                 return None
-            if now - p > POKE_TTL_S:
-                self._poke_at = None
+            p = self._pending
+            if p is None or now < p.due or now < self._poke_try_at:
                 return None
-            if now - p < POKE_DELAY_S or now < self._poke_try_at:
-                return None
-            return p
+            self._poke_try_at = now + POKE_RETRY_S
+            return dataclasses.replace(p)
+
+    def _poke_hold_until(self, at):
+        """Look at the pending run again at `at` (the floor's end), sooner
+        than POKE_RETRY_S would."""
+        with self._poke_lock:
+            self._poke_try_at = at
+
+    def _poke_drop(self):
+        with self._poke_lock:
+            self._pending = None
 
     def _consume_poke(self, now):
-        """A run is being made: clear the pokes it answers, the ones at
-        least POKE_DELAY_S old. One that arrives while it runs stays."""
+        """A run is being made, or was decided against for good (no claude,
+        too old): the pending run it answers, one already due, is spent. One
+        that arrives while it runs is a new one and stays."""
         with self._poke_lock:
-            if (self._poke_at is not None
-                    and now - self._poke_at >= POKE_DELAY_S):
-                self._poke_at = None
+            if self._pending is not None and now >= self._pending.due:
+                self._pending = None
+
+    def _poke_again(self, held, at):
+        """A run after a turn found the answer reused: put it back once, to
+        run when the cache reaches USAGE_REUSE_S (`at`), if POKE_TTL_S
+        allows. A Stop that came during the run is kept with it."""
+        if held.retried:
+            return
+        with self._poke_lock:
+            p = self._pending
+            if p is None:
+                self._pending = self.Pending(held.first, held.last, at,
+                                             retried=True)
+            else:
+                p.first = min(p.first, held.first)
+                p.due = max(p.due, at)
+                p.retried = True
+            self._poke_try_at = 0.0
 
     def scan_stops(self, now=None):
-        """Poke for each Claude turn that ended since the last look: a Stop in
-        any session's slot under the state folder (<sid>.state, where the
-        hook shim leaves the newest event), or a session ended (<sid>.ended).
-        The second is there because `claude -p` ends its session straight
-        after its Stop and the shim then removes the slot, so a Stop alone
-        would never be seen for it. Every session is looked at, so concurrent
-        ones all count, and they all feed the one poke. The first look only
-        takes a baseline, so a restart does not poke for old Stops. Codex's
-        slots are another folder and never looked at. Never raises."""
+        """Poke for each Claude Code turn that ended since the last look: a
+        Stop or StopFailure (TURN_END_EVENTS) in any session's slot under the
+        state folder (<sid>.state, where the hook shim leaves the newest
+        event), or a session that ended (<sid>.ended, SessionEnd). The
+        second is there because `claude -p` ends its session straight after
+        its Stop and the shim then removes the slot, so a Stop alone would
+        never be seen for it. Every session is looked at, and they all feed
+        the one pending run. The first look only takes a baseline, so a
+        restart does not poke for old Stops; a folder that is not there yet
+        is an empty baseline, so the first Stop after it appears pokes.
+        Codex's slots are another folder and never looked at.
+
+        Nothing is read while the setting is off (the last tick says so):
+        the baseline is dropped, and the next look after it is turned on
+        takes a new one. Never raises; a failure is said by type, as
+        tick_once says one."""
         try:
-            h = self._home()
-            if h is None or h.kind != claude_home.NATIVE:
+            d = self._scan_dir
+            if d is None:
+                self._stops_seen = None
                 return
-            d = h.state_dir
             try:
                 names = os.listdir(d)
             except FileNotFoundError:
-                names = []          # no hook has fired yet: an empty baseline
-            except OSError:
-                return
+                names = []
             now = self._now() if now is None else now
             seen = {}
             for name in names:
                 path = os.path.join(d, name)
-                if name.endswith(".state"):
-                    try:
+                try:
+                    if name.endswith(".state"):
                         with open(path, encoding="utf-8") as f:
                             doc = json.load(f)
-                        if doc.get("event") != "Stop":
+                        if (not isinstance(doc, dict)
+                                or doc.get("event") not in TURN_END_EVENTS):
                             continue
                         stamp = float(doc["t"])
-                    except (OSError, ValueError, KeyError, TypeError,
-                            AttributeError, RecursionError):
-                        continue
-                elif name.endswith(".ended"):
-                    try:
+                    elif name.endswith(".ended"):
                         stamp = os.stat(path).st_mtime
-                    except OSError:
+                    else:
                         continue
-                else:
+                except (OSError, ValueError, KeyError, TypeError,
+                        OverflowError, RecursionError):
+                    # Gone between listdir and open, half written, or not a
+                    # slot at all (a `t` of 1e400 is OverflowError).
                     continue
                 if _finite(stamp):
                     seen[name] = stamp
@@ -1027,12 +1157,11 @@ class RefreshWatch:
             if before is None:
                 return
             for name, stamp in seen.items():
-                if stamp > before.get(name, -1.0) and (
-                        now - stamp <= POKE_TTL_S):
-                    self.poke(now)
-                    return
-        except Exception:
-            pass
+                if (stamp > before.get(name, -math.inf)
+                        and now - stamp <= POKE_TTL_S):
+                    self.poke(min(stamp, now))
+        except Exception as e:
+            self._say_failure(type(e).__name__)
 
     def tick_once(self):
         """One decision and at most one run. Never raises: a refresh is
@@ -1051,6 +1180,8 @@ class RefreshWatch:
 
     def _tick(self):
         now = self._now()
+        # Claimed first: every return below has looked at it.
+        held = self._poke_claim(now)
         on = self._enabled()
         if on is None:
             # config.json could not be read (a lock, a write caught half
@@ -1071,13 +1202,19 @@ class RefreshWatch:
             if self._mem is not None:
                 self._mem = State(self._mem.last_run_at,
                                   cleared_at=self._mem.cleared_at)
+            # And no scan and no run after a turn while it is off.
+            self._scan_dir = None
+            self._poke_drop()
             return
         h = self._home()
         if h is None or h.kind != claude_home.NATIVE:
             # Before the config is read: a WSL home's is a UNC path, and
             # nothing here may stat one. None: the record cannot be read
             # (claude_home.known), and a guess is not run against.
+            self._scan_dir = None
+            self._poke_drop()
             return
+        self._scan_dir = h.state_dir
         state = self._floor(load_state(self._blink_home))
         if state.last_run_at > now:
             # The clock went back past the last run. Counted as run just
@@ -1094,15 +1231,21 @@ class RefreshWatch:
                    board_alive=bool(self._board_alive()),
                    cache_at=_cache_at(view),
                    other_at=self._other_at(), state=state)
-        # A poke is a turn that ended (scan_stops): tried at most every
-        # POKE_RETRY_S, and it runs under poke_due's guards, which leave out
-        # the idle reading and the cache's age.
-        poke_at = self._poke_ripe(now)
+        # A run after a turn (scan_stops, poke_due): no idle reading and no
+        # cache age, but not past a source that reported since the Stop.
         poked = False
-        if poke_at is not None:
-            with self._poke_lock:
-                self._poke_try_at = now + POKE_RETRY_S
-            poked = poke_due(now, poke_at=poke_at, **ask)
+        if held is not None:
+            poked = poke_due(now, poke_at=held.last, due_at=held.due, **ask)
+            other = _seen_at(now, ask["other_at"])
+            if (other is not None
+                    and other >= held.last - POKE_SOURCE_SLACK_S):
+                # Already shown by a status line or another source: the
+                # fallback has nothing to add for this turn.
+                self._poke_drop()
+            elif not poked and ask["board_alive"] and state.off_reason == "":
+                # Held by the floor only: looked at again when it ends.
+                self._poke_hold_until(max(
+                    now, state.last_run_at + poke_gap(state)))
         # The idle probe starts a process on macOS, so it is asked only once
         # everything else already says yes.
         regular = due(now, idle_s=0.0, **ask)
@@ -1144,8 +1287,10 @@ class RefreshWatch:
         # Presence is proven only by a reading: the Linux rule (another
         # source's activity) lets a run happen, but is not a person at the
         # desk now.
-        self._ask(exe, h, state, now,
-                  proven=idle_s is not None and idle_s < IDLE_LIMIT_S)
+        reused = self._ask(exe, h, state, now,
+                           proven=idle_s is not None and idle_s < IDLE_LIMIT_S)
+        if reused is not None and poked:
+            self._poke_again(held, reused + USAGE_REUSE_S)
 
     def activity_for(self, fetched_at):
         """When to date the saved /usage as activity: the start of the run
@@ -1229,6 +1374,7 @@ class RefreshWatch:
             raised.append(type(e).__name__)
         unread = False
         moved = None
+        reused = None
         # Why an exit-0 run failed, in fixed words: both used to read
         # "failed (exit 0)", and a logged-out Claude Code (no cache) could
         # not be told from output that changed shape (review of PR #8).
@@ -1248,7 +1394,14 @@ class RefreshWatch:
                 unread = True
             else:
                 moved = _cache_at(view)
-                if moved is None or moved < started - MOVED_SLACK_S:
+                if (moved is not None and moved < started - MOVED_SLACK_S
+                        and started - moved < USAGE_REUSE_S):
+                    # Claude Code answered from its reuse window and wrote
+                    # nothing: inconclusive, not a step toward the backoff
+                    # (review of PR #36).
+                    unread = True
+                    reused = moved
+                elif moved is None or moved < started - MOVED_SLACK_S:
                     verdict = Verdict.FAILED
                     why = "no cache written"
         # `blink config usage-refresh on` may have landed while claude ran
@@ -1288,7 +1441,7 @@ class RefreshWatch:
             for name in (put_failed, unsaved):
                 if name:
                     self._say_failure(name)
-            return
+            return None
         # A failed write is said after the run's own line, by type.
         unsaved = self._keep(new)
         if raised or (verdict is Verdict.FAILED and not codes):
@@ -1296,7 +1449,9 @@ class RefreshWatch:
             # FAILED, and so does the except above), or the run folder could
             # not be made, which is an OSError too.
             self._say_failure(raised[-1] if raised else "OSError")
-            return
+            return None
+        elif reused is not None:
+            print("usage refresh skipped (answer reused)", file=sys.stderr)
         elif verdict is Verdict.OK:
             print("usage refresh ran", file=sys.stderr)
         elif verdict is Verdict.TIMEOUT:
@@ -1309,6 +1464,7 @@ class RefreshWatch:
         self._said = None
         if unsaved:
             self._say_failure(unsaved)
+        return reused
 
     def start(self):
         """Run tick_once() every TICK_S on a daemon thread, for the
@@ -1319,14 +1475,23 @@ class RefreshWatch:
         return t
 
     def _run(self):
-        # Every POKE_SCAN_S a look for a Stop (cheap: a few small files), and
-        # the full tick every TICK_S as before, or at once for a poke that is
-        # ripe (_poke_ripe holds it to one try per POKE_RETRY_S).
-        next_tick = 0.0
+        # Every POKE_SCAN_S a look for a Stop (scan_stops, nothing while the
+        # setting is off), and the full tick every TICK_S as before, or
+        # sooner for a pending run that is due (_poke_ready).
+        clock = [0.0]
         while True:
+            self._loop_once(clock)
+            self._sleep(POKE_SCAN_S)
+
+    def _loop_once(self, clock):
+        """One pass of _run. `clock` holds when the next timer tick is due,
+        on the monotonic clock. Guarded: one exception is said by type and
+        never ends the thread."""
+        try:
             self.scan_stops()
-            if (time.monotonic() >= next_tick
-                    or self._poke_ripe(self._now()) is not None):
+            if (self._mono() >= clock[0]
+                    or self._poke_ready(self._now())):
                 self.tick_once()
-                next_tick = time.monotonic() + TICK_S
-            time.sleep(POKE_SCAN_S)
+                clock[0] = self._mono() + TICK_S
+        except Exception as e:
+            self._say_failure(type(e).__name__)
