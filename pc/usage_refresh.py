@@ -77,8 +77,12 @@ POKE_SOURCE_SLACK_S = 10
 # the live check above moved the cache on the first try.
 POKE_DELAY_S = 5
 # How long a pending run waits for its guards (the floor, a board answering)
-# after the newest Stop it holds, then goes, with a line in the log. Two and a
-# half floors: a run held by the floor still gets its turn.
+# past the later of the newest Stop it holds and the time it is due, then goes,
+# with a line in the log. Two and a half floors: a run held by the floor still
+# gets its turn. From the due time too, because a run put back for Claude
+# Code's reuse window is due USAGE_REUSE_S after the cache, which can fall
+# after Stop + POKE_TTL_S (a run at L, a Stop at L+5, the run held by the
+# floor to L+120 and its answer reused: due about L+310, past L+305).
 POKE_TTL_S = 300
 # How often a pending run that a guard other than the floor held is looked at
 # again. The floor itself is waited out exactly. One look a second for
@@ -1033,10 +1037,11 @@ class RefreshWatch:
             self._say_failure(type(e).__name__)
 
     def _poke_expired(self, now):
-        """Drop a pending run whose newest Stop is older than POKE_TTL_S,
-        and say so once. Caller holds the lock."""
+        """Drop a pending run that has waited more than POKE_TTL_S past the
+        later of its newest Stop and its due time, and say so once. Caller
+        holds the lock."""
         p = self._pending
-        if p is not None and now - p.last > POKE_TTL_S:
+        if p is not None and now - max(p.last, p.due) > POKE_TTL_S:
             self._pending = None
             if self._said != "expired":
                 self._said = "expired"
@@ -1089,8 +1094,9 @@ class RefreshWatch:
 
     def _poke_again(self, held, at):
         """A run after a turn found the answer reused: put it back once, to
-        run when the cache reaches USAGE_REUSE_S (`at`), if POKE_TTL_S
-        allows. A Stop that came during the run is kept with it."""
+        run when the cache reaches USAGE_REUSE_S (`at`); POKE_TTL_S counts
+        from then (_poke_expired). A Stop that came during the run is kept
+        with it."""
         if held.retried:
             return
         with self._poke_lock:

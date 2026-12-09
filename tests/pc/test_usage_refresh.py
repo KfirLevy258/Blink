@@ -2535,11 +2535,11 @@ def test_a_pending_run_that_expires_says_so_once(tmp_path, monkeypatch,
     t, runs = _poke_watch(tmp_path, monkeypatch, alive=False)
     t.w.poke(NOW - ur.POKE_DELAY_S)
     t.w.tick_once()
-    t.clock[0] = NOW + ur.POKE_TTL_S
+    t.clock[0] = NOW + ur.POKE_TTL_S + 1
     t.w.tick_once()
     assert runs == [] and t.w._pending is None
     t.w.poke(t.clock[0])
-    t.clock[0] += ur.POKE_TTL_S + 1
+    t.clock[0] += ur.POKE_TTL_S + ur.POKE_DELAY_S + 1
     t.w.tick_once()
     assert capsys.readouterr().err.splitlines() == [
         "usage refresh skipped (turn not refreshed in time)"]
@@ -2646,6 +2646,66 @@ def test_a_reused_answer_is_tried_once_more_when_the_cache_is_old_enough(
     t.clock[0] = again + ur.POKE_MIN_S
     t.w.tick_once()
     assert len(runs) == 2                 # and only once
+
+
+def test_a_retry_for_a_reused_answer_outlives_the_stops_ttl(tmp_path,
+                                                          monkeypatch,
+                                                          capsys):
+    # A run at L, a Stop at L+5. The run held by the floor goes at L+120 and
+    # Claude Code answers from its reuse window (the cache, fetched about
+    # L+10, is not rewritten), so the retry is due at L+10+USAGE_REUSE_S =
+    # L+310: after Stop + POKE_TTL_S = L+305. It must still run, and the
+    # expiry line must not be said.
+    L = NOW
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _set_state(t, last_run_at=L)
+    _write_config(t.home, L + 10)
+    t.clock[0] = L + 5
+    t.w.poke(L + 5)
+    assert L + 5 + ur.POKE_TTL_S < L + 10 + ur.USAGE_REUSE_S
+
+    answers = []
+
+    def runner(argv, **kw):
+        runs.append(argv)
+        if len(runs) > 1:               # the retry: the cache is old enough
+            _write_config(t.home, t.clock[0])
+        answers.append(1)
+        return subprocess.CompletedProcess(argv, 0, ZERO.encode(), b"")
+    t.w._runner = runner
+    for now in range(int(L) + 6, int(L) + 121):
+        t.clock[0] = float(now)
+        t.w.tick_once()
+    assert len(runs) == 1               # at L+120, not before, and reused
+    assert t.state().fails == 0 and t.w._pending is not None
+    assert t.w._pending.due == L + 10 + ur.USAGE_REUSE_S
+    capsys.readouterr()
+    for now in range(int(L) + 121, int(L) + 10 + ur.USAGE_REUSE_S):
+        t.clock[0] = float(now)
+        t.w.tick_once()
+    assert len(runs) == 1               # not before the cache is 5 min old
+    t.clock[0] = L + 10 + ur.USAGE_REUSE_S
+    t.w.tick_once()
+    assert len(runs) == 2
+    err = capsys.readouterr().err
+    assert "turn not refreshed in time" not in err
+    assert err.splitlines() == ["usage refresh ran"]
+    assert t.w._pending is None and t.state().fails == 0
+
+
+def test_a_retry_that_is_never_answered_still_expires(tmp_path, monkeypatch,
+                                                      capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch, alive=False)
+    t.w.poke(NOW)
+    t.w._pending.due = NOW + 400
+    t.clock[0] = NOW + 400 + ur.POKE_TTL_S
+    t.w.tick_once()
+    assert t.w._pending is not None      # still inside the TTL from due
+    t.clock[0] += 1
+    t.w.tick_once()
+    assert t.w._pending is None and runs == []
+    assert capsys.readouterr().err.splitlines() == [
+        "usage refresh skipped (turn not refreshed in time)"]
 
 
 def test_an_unmoved_old_cache_is_still_a_failure(tmp_path, monkeypatch,
