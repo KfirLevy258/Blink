@@ -355,8 +355,9 @@ marks a capability the board or app does not have yet.
   status.openai.com on the board".
 - **Update the app by itself:** "New versions install when the board is
   idle".
-- **Keep figures fresh** (New): "Runs Claude Code's own /usage now and
-  then. Sends no messages."
+- **Keep figures fresh** (New): "Runs Claude Code's own /usage about every
+  10 minutes while you're at the computer, and soon after each Claude Code
+  turn ends. Sends no messages and uses no quota."
 - **Doze when nobody's around** (New): "Dims the board after 4 hours with
   nothing running".
 

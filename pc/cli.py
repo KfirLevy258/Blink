@@ -3856,9 +3856,10 @@ def daemon_watchdog():
 
 
 REFRESH_QUESTION = (
-    "BLINK can keep your figures current when Claude Code isn't running, by"
-    " asking Claude Code's /usage now and then. It sends no messages and"
-    " uses no quota. Turn on? ")
+    "BLINK can keep your figures current by running Claude Code's /usage"
+    " about every 10 minutes while you're at the computer, and soon after"
+    " each Claude Code turn ends. It sends no messages and uses no quota."
+    " Turn on? ")
 REFRESH_OFF_HINT = "off (turn on with: blink config usage-refresh on)"
 _ASK_TRIES = 3
 
@@ -7294,11 +7295,12 @@ _CONFIG = {
     # on also clears why it went off by itself (see _clear_refresh_off).
     "usage-refresh": _Setting(
         usage_refresh.SETTING, usage_refresh.enabled,
-        "run Claude Code's own /usage now and then, to keep figures fresh"
-        " when it isn't running",
-        ("The bridge will run `claude -p /usage` about every 25 minutes when",
-         "nothing else has fresh figures and someone is at the computer. It",
-         "sends no messages and uses no quota."),
+        "run Claude Code's own /usage about every 10 minutes while you're at"
+        " the computer, and soon after each Claude Code turn ends",
+        ("The bridge will run `claude -p /usage` about every 10 minutes while",
+         "you're at the computer and nothing else has fresh figures, and soon",
+         "after each Claude Code turn ends unless its status line already",
+         "showed it. It sends no messages and uses no quota."),
         ("The bridge will not run Claude Code.",)),
     # On unless turned off (desktop_chat_activity.DEFAULT_ON). The on-text
     # says what is read because the watcher looks inside Desktop's own data

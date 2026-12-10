@@ -2356,7 +2356,7 @@ def test_refresh_row_is_live_and_doze_is_disabled_with_their_sentences():
     """, _live(), search="?panel=board")
     # Keep figures fresh is live since develop's usage refresh merged:
     # the usage_refresh key of /api/computer. Doze still waits.
-    assert r["refresh"] == [False, "false", "Runs Claude Code's own /usage now and then. Sends no messages."]
+    assert r["refresh"] == [False, "false", "Runs Claude Code's own /usage about every 10 minutes while you're at the computer, and soon after each Claude Code turn ends. Sends no messages and uses no quota."]
     assert r["doze"] == [True, "false", "Dims the board after 4 hours with nothing running"]
     assert r["posts"] == 0
 

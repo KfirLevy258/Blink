@@ -9,9 +9,10 @@ import pytest
 from pc import claude_home, cli, user_config
 from pc import usage_refresh as ur
 
-QUESTION = ("BLINK can keep your figures current when Claude Code isn't"
-            " running, by asking Claude Code's /usage now and then. It sends"
-            " no messages and uses no quota. Turn on? ")
+QUESTION = ("BLINK can keep your figures current by running Claude Code's"
+            " /usage about every 10 minutes while you're at the computer,"
+            " and soon after each Claude Code turn ends. It sends no"
+            " messages and uses no quota. Turn on? ")
 
 
 @pytest.fixture(autouse=True)

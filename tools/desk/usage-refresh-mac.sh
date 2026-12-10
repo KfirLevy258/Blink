@@ -76,13 +76,18 @@ TOTAL_H=8
 WAIT_CLAUDE_MIN=20
 
 # The daemon's own numbers (pc/usage_refresh.py), kept in step by hand:
-# IDLE_LIMIT_S 30 min, REFRESH_AFTER_S 25 min, TICK_S 60 s, FRESH_SOURCE_S
-# 15 min. IDLE_JUDGE adds one tick: a run decided at 29:59 of idle is logged
-# up to a minute later, when this script may already read 30:30.
+# IDLE_LIMIT_S 30 min, REFRESH_AFTER_S 10 min, TICK_S 60 s, FRESH_SOURCE_S
+# 15 min, POKE_MIN_S 2 min (the floor for a run after a Claude Code turn).
+# IDLE_JUDGE adds one tick: a run decided at 29:59 of idle is logged up to a
+# minute later, when this script may already read 30:30.
 IDLE_LIMIT=1800
 IDLE_JUDGE=1860
-# REFRESH_AFTER_S less a minute: the gap is between two looks a minute apart.
-SPACING_SLACK=1440
+# Each less a minute: the gap is between two looks a minute apart. The timer
+# spaces its runs by REFRESH_AFTER_S; a run after a turn may follow any run
+# by POKE_MIN_S, and the log line does not say which kind ran, so the hard
+# floor is POKE_FLOOR_SLACK and a gap under SPACING_SLACK is only noted.
+SPACING_SLACK=540
+POKE_FLOOR_SLACK=60
 FRESH_SOURCE=900
 
 usage() {
@@ -365,7 +370,7 @@ if [ "$DRY" = 1 ]; then
 	echo " 2. Install: $( [ "$SKIP_INSTALL" = 1 ] && echo "skipped" || echo "tools/build_binary.sh into $OUTDIR/usage-refresh-<stamp>/dist, then dist/blink/blink install </dev/null") ; then ~/.blink/bin/blink config usage-refresh on, and check blink status shows it on."
 	echo " 3. Wait up to $WAIT_CLAUDE_MIN min for Claude Desktop and Claude Code to be quit, then phase A, nobody home, $PHASE_A_MIN min: no presence faked; expect no run once idle passes 30 min."
 	echo " 4. Probe: does caffeinate -u -t 5 reset HIDIdleTime? Two tries, with idle over a minute."
-	echo " 5. Phase B until $TOTAL_H h after the watch starts: if the probe said yes, caffeinate -u every 60 s and expect a run about every 25-30 min, each with the cache moved and no transcript; if no, one direct run_once and a nobody-home watch to the end."
+	echo " 5. Phase B until $TOTAL_H h after the watch starts: if the probe said yes, caffeinate -u every 60 s and expect a run about every 10-11 min (and within about 2 min of a Claude Code turn that ends), each with the cache moved and no transcript; if no, one direct run_once and a nobody-home watch to the end."
 	echo " 6. Report to $OUTDIR/usage-refresh-<stamp>.md and a notification."
 	exit 0
 fi
@@ -754,11 +759,14 @@ if [ "$RESETS" = yes ]; then
 		check SKIPPED "Phase B: each run moved fetchedAtMs" "no run"
 	fi
 	if [ -z "$W_MIN_GAP" ]; then
-		check SKIPPED "Phase B: runs at least 25 min apart" "fewer than two runs"
+		check SKIPPED "Phase B: runs at least 2 min apart" "fewer than two runs"
 	elif [ "$W_MIN_GAP" -ge "$SPACING_SLACK" ]; then
-		check PASS "Phase B: runs at least 25 min apart" "closest two $(mins "$W_MIN_GAP") min apart"
+		check PASS "Phase B: runs at least 2 min apart" "closest two $(mins "$W_MIN_GAP") min apart (the timer's 10)"
+	elif [ "$W_MIN_GAP" -ge "$POKE_FLOOR_SLACK" ]; then
+		check PASS "Phase B: runs at least 2 min apart" "closest two $(mins "$W_MIN_GAP") min apart"
+		finding "Phase B: two runs $(mins "$W_MIN_GAP") min apart, under the timer's 10: a run after a Claude Code turn."
 	else
-		check FAIL "Phase B: runs at least 25 min apart" "two runs $(mins "$W_MIN_GAP") min apart"
+		check FAIL "Phase B: runs at least 2 min apart" "two runs $(mins "$W_MIN_GAP") min apart"
 	fi
 	if [ "$W_FAILS" = 0 ] && [ "$W_OFF" = 0 ]; then
 		check PASS "Phase B: no failed run, no shutdown" "no failed or off line in bridge.log"
