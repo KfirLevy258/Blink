@@ -25,10 +25,19 @@ enum cfg_mode {
  * stored; an unused accessor costs nothing, because the linker drops it.
  * Nothing clears the network or setup-AP passwords such a board still
  * holds -- see the comment at that erase.
+ *
+ * One exception to "reserved": the token's last four bytes now hold quiet
+ * hours (cfg_get_quiet below), so the token itself is 316 bytes, 315
+ * characters. That is safe because no firmware reads a token any more except
+ * to erase it, and release.sh never shipped the WiFi build that wrote one:
+ * field boards hold zeros there, which read as quiet hours off. A downgrade
+ * to an older image finds an empty token (token[0] is still 0) or, from a
+ * long legacy one, a shorter one -- and that image also only ever erases it.
+ * CFG_TOKEN_MAX stays 320: the frozen legacy layouts are sized by it.
  */
 #define CFG_SSID_MAX 33		/* 32 + NUL */
 #define CFG_PSK_MAX 65		/* 64 + NUL */
-#define CFG_TOKEN_MAX 320	/* OAuth refresh tokens are long */
+#define CFG_TOKEN_MAX 320	/* the old field; the token now gets 316 of it */
 
 int cfg_init(void);
 
@@ -57,7 +66,10 @@ int cfg_clear_token(void);
  * another sign-in. */
 int cfg_clear_wifi(void);
 
-#define CFG_AP_PSK_MAX 17	/* 16 + NUL; generated ones are 10 chars */
+/* 16 + NUL on every record before 2026-11-25; the field now keeps 16 bytes and
+ * its old NUL is the panel byte (cfg_store.c, struct rec). The setter stores
+ * at most 15 characters; generated ones are 10. */
+#define CFG_AP_PSK_MAX 17
 
 /* The setup AP's WPA2 password: random, generated once at first boot and
  * stable thereafter, so a printed/remembered QR keeps working. Rides in the
@@ -176,6 +188,19 @@ uint8_t cfg_get_focus_on(void);
 uint8_t cfg_get_focus_win(void);
 int cfg_set_focus(uint8_t on, uint8_t win);
 
+/* Quiet hours (issue #17): the screen dims to 20% between two times of day.
+ * Stored in the four bytes the token gave up (see the top of this file), so
+ * the record did not change shape. on: 0 off, 1 on. from/until: minutes
+ * since midnight, on the half hour; until may be earlier than from, for a
+ * window that crosses midnight. A record from before them, or any stored
+ * byte this build never writes, reads as off, 22:00 (1320) to 07:00 (420).
+ * The setter refuses on > 1, a time of 1440 or more, or one not a multiple
+ * of 30 (-EINVAL), and writes nothing when nothing changed. Off keeps the
+ * times, so turning quiet hours back on lands where they were. cfg_reset()
+ * clears them; cfg_clear_token() does not touch them. */
+void cfg_get_quiet(uint8_t *on, uint16_t *from_min, uint16_t *until_min);
+int cfg_set_quiet(uint8_t on, uint16_t from_min, uint16_t until_min);
+
 
 /*
  * Which edition this unit is: which boot clip it plays.
@@ -231,5 +256,28 @@ bool cfg_edition_locked(void);
  * -EINVAL for an edition this firmware does not know.
  */
 int cfg_set_edition(uint8_t edition);
+
+/*
+ * Which display module this board drives (issue #23; firmware/src/panel.h has
+ * what differs between them, and the measurements).
+ *
+ * It used to be a build option, and a board built the wrong way came out
+ * mirrored with red and blue swapped. Now one image serves both and this byte
+ * chooses, set over USB with `blink config panel standard|alternate`.
+ *
+ * 0 is standard, so every record any earlier firmware wrote -- this byte was
+ * the NUL of the setup-AP password -- reads as the panel that ships. Any byte
+ * other than 1 reads as standard. cfg_set_panel() refuses anything but 0 and
+ * 1 (-EINVAL) and leaves RAM as it was when the write fails. A factory reset
+ * keeps it: it is a hardware fact, and a reset that mirrored the screen would
+ * leave a menu nobody can operate.
+ */
+enum cfg_panel {
+	CFG_PANEL_STANDARD = 0,
+	CFG_PANEL_ALTERNATE = 1,
+};
+
+uint8_t cfg_get_panel(void);
+int cfg_set_panel(uint8_t panel);
 
 #endif /* CFG_STORE_H */

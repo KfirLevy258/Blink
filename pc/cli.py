@@ -31,8 +31,8 @@ import sys
 import time
 from typing import NamedTuple
 
-from pc import (claude_home, install_codex_hooks, install_hooks,
-                install_statusline, ota, protocol, status_page,
+from pc import (claude_home, desktop_chat_activity, install_codex_hooks,
+                install_hooks, install_statusline, ota, protocol, status_page,
                 statusline_source, update, usage_refresh, user_config,
                 wifi_pair, win_driver, wsl)
 from pc import theme as theme_mod
@@ -1032,6 +1032,12 @@ def _light_rows(desk):
     if desk.desktop and not desk.hooks.light:
         missing.append("the activity light for Desktop's Code tab -- "
                        + _hooks_gap(desk.hooks))
+    # The Desktop chat light (pc/desktop_chat_activity) is deliberately not
+    # listed here. These rows answer "what do Blink's hooks give this desk",
+    # and a desk whose hooks are broken is told it has no activity light; a
+    # best-effort chat row beside that line would read as a contradiction at
+    # the end of an install. `blink status` reports the chat light on its own
+    # lines, where it cannot be mistaken for the hooks' light.
     return shown, missing
 
 
@@ -3109,11 +3115,13 @@ def _announce(home=None, wsl_name=None, named=False):
         print("             usage figures. It keeps the last status line payload")
         print("             Claude Code sent, which also names the session, the")
         print("             working directory and the transcript file. The bridge")
-        print("             reads three things from it: the usage figures, the")
-        print("             session id and the session's running cost. The last")
-        print("             two tell it whether Claude Code's replies keep")
-        print("             coming back without a five-hour limit, and are never")
-        print("             logged. They are saved only on a seat billed by")
+        print("             reads four things from it: the usage figures, the")
+        print("             session id, the session's running cost and how full")
+        print("             its context is (for the sessions card, kept in memory")
+        print("             only). The id and cost tell it whether Claude Code's")
+        print("             replies keep coming back without a five-hour limit.")
+        print("             None of it is logged. Id and cost are saved only on a")
+        print("             seat billed by")
         print("             usage, to count its spend (see below).")
         print("             Nothing in it leaves this machine, and it is readable")
         print("             by you alone.")
@@ -3122,8 +3130,11 @@ def _announce(home=None, wsl_name=None, named=False):
         print("             finishes work, so the panel can show whether it is busy.")
         print("             It records the event name, the time, and the session and")
         print("             agent ids Claude Code generates -- used to tell concurrent")
-        print("             sessions apart, and for nothing else. No prompt, no tool")
-        print("             arguments, no file paths, no message text.")
+        print("             sessions apart -- the project folder's name (never the")
+        print("             path above it), and when a tool starts, whether it is")
+        print("             a file edit or not (the word edit or other, never the")
+        print("             tool's name). No prompt, no tool arguments, no file")
+        print("             paths, no message text.")
         print(f"  Creates    {home.state_dir}")
         print("             one small file per open session, deleted when it ends.")
         print(f"  Changes    {settings_path(home)}")
@@ -3397,11 +3408,14 @@ def _announce_wsl_files(home, name) -> None:
     print("             where those scripts write: the last status line payload")
     print("             Claude Code sent (it also names the session, the")
     print("             working directory and the transcript file; the bridge")
-    print("             reads the usage figures, the session id and the")
-    print("             session's running cost, never logged, and saved only")
-    print("             on a seat billed by usage, to count its spend: see")
-    print("             below), and one small file per open session (event")
-    print("             name, time, session and agent ids). Nothing in it")
+    print("             reads the usage figures, the session id, the")
+    print("             session's running cost and its context fullness, never")
+    print("             logged; id and cost are saved only on a seat billed")
+    print("             by usage, to count its spend: see below), and one")
+    print("             small file per open session (event name, time,")
+    print("             session and agent ids, the project folder's name, and")
+    print("             whether a tool being started edits files: the word")
+    print("             edit or other, never the tool's name). Nothing in it")
     print("             leaves this machine.")
     # "Leaves ... alone" was said whatever was recorded, and over a native
     # record install --wsl then took Blink out of Windows' own settings.json
@@ -3842,9 +3856,10 @@ def daemon_watchdog():
 
 
 REFRESH_QUESTION = (
-    "BLINK can keep your figures current when Claude Code isn't running, by"
-    " asking Claude Code's /usage now and then. It sends no messages and"
-    " uses no quota. Turn on? ")
+    "BLINK can keep your figures current by running Claude Code's /usage"
+    " about every 10 minutes while you're at the computer, and soon after"
+    " each Claude Code turn ends. It sends no messages and uses no quota."
+    " Turn on? ")
 REFRESH_OFF_HINT = "off (turn on with: blink config usage-refresh on)"
 _ASK_TRIES = 3
 
@@ -5250,7 +5265,18 @@ def cmd_uninstall(_args) -> int:
               *_spend_count_files(),
               # The usage refresh's state (when it last ran, why it turned
               # itself off) and any temp name a write of it left.
-              *_usage_refresh_files()):
+              *_usage_refresh_files(),
+              # The daemon's Desktop chat reading for `blink status`
+              # (pc/desktop_chat_activity.READING_FILE), and a pid-scoped
+              # temp name a killed write left. Harmless if kept -- it ages
+              # out in two minutes -- but uninstall takes what the app made.
+              os.path.join(blink_home(), desktop_chat_activity.READING_FILE),
+              # glob.escape: a Blink home with a "[" or "*" in it (a user
+              # name can hold one) is a pattern otherwise, and the leftover
+              # temp would match nothing and stay behind.
+              *glob.glob(glob.escape(os.path.join(
+                  blink_home(), desktop_chat_activity.READING_FILE))
+                  + ".*.tmp")):
         _rm(p)
     # The folder `claude -p /usage` runs in, and whatever Claude Code left
     # in it, subfolders included: the flat _rm_tree refused a folder holding
@@ -5919,6 +5945,9 @@ def cmd_status(args) -> int:
             if stale:
                 print(f"            {_shim_repair_line(stale, bridge_running)}")
 
+    for line in _desktop_chat_lines(desk):
+        print(line)
+
     # The most useful support answer: is fresh data actually arriving?
     #
     # A FRESH payload wins on any desk: something is rendering the status
@@ -5994,6 +6023,108 @@ def cmd_status(args) -> int:
             _session_window_line(*_claude_page(desk, plan))
             _codex_session_line(normalizer.merge(codex) if codex else None)
     return 0
+
+
+def _desktop_chat_lines(desk, watcher=None):
+    """status's Desktop chat rows, apart from the hooks' session count on
+    the Activity row, which stays the hooks' alone (_live_sessions).
+
+    Only where Claude Desktop is installed: on a desk without it, "not
+    available on this Desktop version" would name a program that is not
+    there.
+
+    The availability row always comes from a watcher of status's own,
+    polled once: whether the setting is off and whether Desktop's folders
+    are the shape the watcher can read are both answered by one look.
+
+    Whether a chat is answering is not, so it is not status's own watcher
+    that says it. The watcher's rule (pc/desktop_chat_activity) is that
+    only an IndexedDB write seen BETWEEN two polls can switch the light on;
+    the analytics queue's pending "sent" can only keep an already-lit light
+    on, because on its own it turned the light on for a chat that had
+    stopped answering long before (owner's review of the chat light,
+    2026-11-25). A one-shot poll only takes the baseline, so under that
+    rule it can never be busy, and printing its False as "idle" would be a
+    claim status cannot back -- the same desk could be lit on the board
+    while status said idle. Until 2026-11-25 this row was built from that
+    one poll and so said "busy" from the queue alone, the very fault the
+    rule was changed to remove. On macOS the watcher says nothing at all
+    until it has learned a churn sub-folder, several minutes in, which a
+    status run never lasts.
+
+    The watcher with that history is the running daemon's, and status is
+    another process. So the daemon's watcher writes its verdict to one
+    small file in the Blink home (desktop_chat_activity.READING_FILE:
+    the availability word, busy as a yes/no, the time it was written and
+    the daemon's own pid, nothing observed in Desktop's folders), and with
+    no `watcher` the busy/idle row is read from it. Only a reading younger
+    than READING_MAX_AGE_S counts, only while its writer is the daemon
+    still running, and only when both the daemon and status's own look say
+    "available". Until 2026-11-25 the time stamp alone decided, so after a
+    restart this row could print the old daemon's "busy" for up to two
+    minutes (a reviewer's finding). Now a new daemon's first poll removes
+    the old reading, and read_reading refuses one whose writer's pid is
+    gone: os.kill(pid, 0) on macOS and Linux, and on Windows, where
+    os.kill would terminate the process it asked about, OpenProcess and
+    GetExitCodeProcess, which only look; a Windows check that cannot tell
+    refuses the reading too. On Windows itself that check is (not yet
+    measured on a desk). With no
+    such reading -- the app is not running, has just started and not yet
+    written, or is a version that does not write the file -- there is no
+    busy/idle row: status cannot know, and a guess is a claim it cannot
+    back.
+
+    `watcher`, when given, is a watcher that has already been polling --
+    a test's, standing in for the daemon's -- so its next poll has a
+    baseline and its True/False means what the board shows. A caller that
+    hands in a fresh watcher would be repeating the one-shot fault, so do
+    not.
+
+    Each step is guarded on its own, so a watcher or a reading that raises
+    costs those rows and never the rest of status.
+    """
+    if not (desk.desktop or desk.desktop_installed):
+        return []
+    lines = []
+    busy = None
+    if watcher is not None:
+        try:
+            busy = watcher.poll(time.time())
+        except Exception:
+            busy = None
+        try:
+            said = watcher.availability()
+        except Exception:
+            said = None
+    else:
+        try:
+            chat = desktop_chat_activity.DesktopChatActivity(
+                blink_home=blink_home())
+        except Exception:
+            chat = None
+        try:
+            # availability() takes its one poll itself when none has run.
+            said = chat.availability() if chat is not None else None
+        except Exception:
+            said = None
+        try:
+            reading = desktop_chat_activity.read_reading(blink_home())
+        except Exception:
+            reading = None
+        if (reading is not None
+                and reading.get("availability")
+                == desktop_chat_activity.AVAILABLE):
+            busy = reading.get("busy")
+    word ={desktop_chat_activity.AVAILABLE: "available (best effort)",
+            desktop_chat_activity.UNAVAILABLE:
+                "not available on this Desktop version",
+            desktop_chat_activity.OFF: "turned off"}.get(said, "unknown")
+    lines.append(f"Desktop chat light: {word}")
+    # A bool and nothing else: a watcher whose poll answered something
+    # stranger has not told us either word.
+    if said == desktop_chat_activity.AVAILABLE and isinstance(busy, bool):
+        lines.append("Desktop chat: " + ("busy" if busy else "idle"))
+    return lines
 
 
 def _refresh_status(wsl_home, claude_ver=None) -> str:
@@ -6176,9 +6307,15 @@ def _wire_line(home=None, reachable=True):
         extra.update(burn={"claude": watch.burn_source(),
                            "codex": CodexBurnReader()},
                      plan_source=watch.view)
+    # publish_chat=False: this bus is one poll, and its chat watcher must not
+    # touch desktop_chat.json, the running daemon's reading, which is what
+    # the Desktop chat row above was just read from. A publishing watcher's
+    # first poll removes that file (it takes it for an earlier daemon's), so
+    # with True every --wire run would blank status's busy/idle line until
+    # the daemon's next heartbeat.
     bus = ingest.IngestionBus(
         verdict=session_verdict.SessionVerdict(persist=False),
-        counter=counter, **extra)
+        counter=counter, publish_chat=False, **extra)
     msg = bus.poll()
     _session_window_line(bus.claude_page(), bus.verdict())
     from pc.providers import codex_cli
@@ -6203,7 +6340,7 @@ def _age(seconds: float) -> str:
 
 
 def board_lines(known, ports, undriven=(), blink_cmd="blink",
-                can_update=True):
+                can_update=True, silent=()):
     """The Board lines of `blink status`, from what the app remembers and
     what is plugged in right now.
 
@@ -6218,9 +6355,26 @@ def board_lines(known, ports, undriven=(), blink_cmd="blink",
     `ports`. They are reported in every branch rather than only in the empty
     one: a desk can hold a working board AND a second one Windows has not
     driven, and the working board's line would otherwise hide it.
+
+    `silent` is pc.link_status.silent_ports(): the ports the running daemon
+    gave up on after both hello passes. Only when every port here is in it
+    is a device reported as not answering; a port still being probed, or no
+    daemon to ask, keeps "none identified yet".
     """
     port = known.get("port")
     here = [d for d, _ in ports]
+    # The step anybody can take, for a device that stayed quiet. Never a
+    # flash command: see the silent branch below for why.
+    # With several devices listed "Unplug it" has nothing to point at
+    # (the plural lines above it say "devices" and "one"), so that case
+    # names the thing to unplug: the reader's own BLINK, not the Arduino
+    # beside it.
+    def replug(what="it"):
+        return [f"            Unplug {what} and plug it back in.",
+                "            If it stays this way, email"
+                " support@blink-buddy.com",
+                "            Include what this command prints:"
+                f" {blink_cmd} status"]
     chip = dict(ports)
     out = []
     if not ports and undriven:
@@ -6233,7 +6387,30 @@ def board_lines(known, ports, undriven=(), blink_cmd="blink",
         if port:
             out.append(f"            last seen on {port}")
         return out
-    if port and port in here:
+    # The remembered port names a socket, not a device, so a record that
+    # calls it silent outranks the id and firmware remembered for that
+    # name: nothing on it answered as a BLINK through both passes.
+    #
+    # This is a guard on what is read from disk, not a state today's daemon
+    # writes. The daemon never puts the remembered port into its silent
+    # set: when that port stays quiet through the patient pass,
+    # may_reset_port() allows a reset and the daemon goes on to treat the
+    # port as connected, so it is never among the ports given up on. The
+    # consequences, stated so nobody reads more into the branch below:
+    #   - a BLINK that is crash-looping on the port it used before is still
+    #     shown here as identified, with its remembered id and firmware.
+    #     The "or isn't starting" line reaches it only on a port the app
+    #     has not seen it on (a different socket, a new machine, a deleted
+    #     board.json);
+    #   - likewise an Arduino clone plugged in where the BLINK used to be is
+    #     shown under the BLINK's remembered name until something else
+    #     identifies. That was so before issue #16 and is not changed here.
+    # link.json is still a file, and a later daemon may report differently,
+    # so the check stays: a port reported silent is never printed as the
+    # identified board. With a link up the record carries no silent ports,
+    # so a working board is always identified.
+    identified = bool(port) and port in here and port not in silent
+    if identified:
         ident = []
         if known.get("board_id"):
             ident.append(f"id {known['board_id']}")
@@ -6241,6 +6418,45 @@ def board_lines(known, ports, undriven=(), blink_cmd="blink",
             ident.append(f"firmware {known['fw']}")
         tail = f" -- {', '.join(ident)}" if ident else ""
         out.append(f"Board       {port} ({chip[port]}){tail}")
+    elif here and all(d in silent for d in here):
+        # Every port here opened and stayed quiet through BOTH hello passes:
+        # the 1.5 s one and the 11 s one, which is long enough to hear even a
+        # board still booting (PROBE_PATIENT_S). The daemon puts a port in
+        # its silent set only then and reports it in link.json, because
+        # status itself never opens a port the daemon holds. Until issue #16
+        # this read "none identified yet" for ever, which the owner in #12
+        # took for "still working on it" and had to ask a chatbot about.
+        #
+        # What it says is what was measured and no more. The first wording,
+        # "This board has no BLINK firmware yet." followed by
+        # tools/burn-claude.sh, was refused in review for three reasons:
+        #   - burn-claude.sh stops without the Zephyr toolchain and the
+        #     private signing key, so a customer cannot run it (the same
+        #     thing that blocked #21), and the README's "Programming a unit"
+        #     it pointed at is the factory section;
+        #   - any quiet CH340 or CP210x lands here, an Arduino clone plugged
+        #     in while the BLINK runs over WiFi included, and it was being
+        #     told to take BLINK firmware;
+        #   - a BLINK that is crash-looping, or a fused one that is not
+        #     booting, is as silent as a blank one, and an owner whose board
+        #     ran yesterday must not read this as "re-flash it".
+        # So: a device that isn't answering as a BLINK, the two readings if
+        # it is one, and the step anybody can take. No flash command.
+        seen = ", ".join(f"{d} ({c})" for d, c in ports)
+        out.append(f"Board       {seen}")
+        if len(ports) == 1:
+            out.append("            A USB serial device here isn't answering"
+                       " as a BLINK.")
+            out.append("            If it is your BLINK, it has no firmware"
+                       " or isn't starting.")
+        else:
+            out.append("            The USB serial devices here aren't"
+                       " answering as a BLINK.")
+            out.append("            If one is your BLINK, it has no firmware"
+                       " or isn't starting.")
+        out += replug("it" if len(ports) == 1 else "your BLINK")
+        if port:
+            out.append(f"            last seen on {port}")
     elif here:
         seen = ", ".join(f"{d} ({c})" for d, c in ports)
         out.append(f"Board       none identified yet -- looking at {seen}")
@@ -6250,7 +6466,7 @@ def board_lines(known, ports, undriven=(), blink_cmd="blink",
         out.append("Board       not plugged in"
                    + (f" (last seen on {port})" if port else ""))
     others = [(d, c) for d, c in ports if d != port]
-    if port and port in here and others:
+    if identified and others:
         names = ", ".join(f"{d} ({c})" for d, c in others)
         out.append(f"            other serial devices: {names}"
                    " -- asked once, not BLINK, left alone")
@@ -6301,9 +6517,14 @@ def board_lines(known, ports, undriven=(), blink_cmd="blink",
 def _board_lines():
     try:
         from claude_usage_bridge import describe_ports, remembered_board
+        from pc import link_status
+        # A stale or missing link.json (no daemon running) gives no silent
+        # ports, so nothing is called blank on a guess.
+        silent = link_status.silent_ports(link_status.read(blink_home()))
         return board_lines(remembered_board(blink_home()), describe_ports(),
                            win_driver.undriven_boards(), command_to_type(),
-                           can_update=_update_reaches_the_service())
+                           can_update=_update_reaches_the_service(),
+                           silent=silent)
     except Exception as e:
         return [f"Board       could not list serial ports: {e}"]
 
@@ -6700,13 +6921,37 @@ def cmd_provision(args) -> int:
     """
     import serial                      # only this path needs it installed
 
+    port = _board_port(args)
+    if not port:
+        return 1
+    return _with_port_borrowed(lambda: _stamp_edition(serial, port, args))
+
+
+def _board_port(args):
+    """The port named by --port, or the board found on its own; None, after
+    saying so, when there is neither. For provision, the one command that
+    talks to the board in place of the daemon."""
     from claude_usage_bridge import autodetect_port
 
     port = args.port or autodetect_port()
     if not port:
         print("No board found. Plug one in, or pass --port.", file=sys.stderr)
-        return 1
+        return None
+    return port
 
+
+def _with_port_borrowed(talk) -> int:
+    """Stop the daemon, run `talk()`, and start the daemon again exactly once
+    on every way out, returning what `talk()` returned.
+
+    cmd_provision's alone. `blink config panel` (issue #23) used it too until
+    2026-11-25, and both the open and the restart reset the board -- which a
+    factory step can afford and a desk with a fresh, unconfirmed update
+    cannot (MCUboot reverts an image reset before ota_mark_healthy). That
+    command now goes through the running daemon instead
+    (settings_request.PANEL_REQUEST_FILE). Kept a function of its own so
+    the restart lives in one place; it has been lost before (below).
+    """
     from pc import service_ctl
 
     stopped = False
@@ -6742,7 +6987,7 @@ def cmd_provision(args) -> int:
             # stop(), which the fleet suite and halt() share.
             _kill_by_path()
             time.sleep(1.0)
-        return _stamp_edition(serial, port, args)
+        return talk()
     finally:
         if stopped:
             print(f"Background service ... {service_ctl.start_service()}")
@@ -6751,10 +6996,56 @@ def cmd_provision(args) -> int:
 def _stamp_edition(serial, port, args) -> int:
     """cmd_provision's half that holds the port: open it, wait for hello,
     send the edition, read back the board's answer."""
+    rc, said = _tell_board(serial, port, args.baud,
+                           protocol.edition(args.edition), ("[cfg] edition",))
+    if rc is not None:
+        return rc
+
+    if said:
+        line = said.split("[cfg] ", 1)[-1]
+        print(line)
+        # A refusal is not a success. The edition latches on the first stamp
+        # and the board declines every one after it (cfg_set_edition), so a
+        # unit that comes back down the line for a second pass has to fail
+        # here loudly rather than be boxed as whatever the label said.
+        if "refusing" in line:
+            print("This unit was stamped already. Clearing it means erasing"
+                  " the config partition\nover USB with the board in"
+                  " bootloader mode -- a factory operation, on purpose.",
+                  file=sys.stderr)
+            rc = 1
+        else:
+            rc = 0
+    else:
+        print(f"Sent edition={args.edition}, but the board did not confirm it."
+              "\nA board running firmware older than this feature ignores the"
+              " message.", file=sys.stderr)
+        rc = 1
+
+    return rc
+
+
+def _tell_board(serial, port, baud, msg, answers, wait_s=3.0):
+    """Open `port`, wait for the board's hello, send `msg` once, and listen
+    for the board's console line about it.
+
+    Returns (rc, line). rc is 1 when the exchange never happened -- the port
+    would not open, no hello came, or the line would not encode -- and that
+    has already been said on stderr; it is None otherwise. `line` is the last
+    line heard that contains one of `answers`, or None when none came, which
+    is what a board too old to know `msg` sounds like.
+
+    _stamp_edition's body, lifted out of it when `blink config panel` (issue
+    #23) briefly shared the exchange; the waits, the open dance and the
+    wording of every failure are as they were. That command no longer opens
+    the port -- its open resets the board, which it promised not to do -- so
+    provision is the only caller. The line is returned for the caller to
+    read, never logged: it is text off the serial buffer.
+    """
     try:
         ser = serial.Serial()
         ser.port = port
-        ser.baudrate = args.baud
+        ser.baudrate = baud
         ser.timeout = 0.2
         # Same open dance as the daemon: leave DTR/RTS alone, then pulse RTS,
         # so the board comes up in run mode rather than the ROM loader. See
@@ -6770,7 +7061,7 @@ def _stamp_edition(serial, port, args) -> int:
         ser.reset_input_buffer()
     except Exception as e:
         print(f"Could not open {port}: {e}", file=sys.stderr)
-        return 1
+        return 1, None
 
     try:
         # Wait for the board to say hello before sending anything.
@@ -6796,26 +7087,26 @@ def _stamp_edition(serial, port, args) -> int:
                 ready = True
                 break
         if not ready:
-            # The finally below closes the port, and cmd_provision's starts
-            # the service. Both used to be done here as well, so this path
-            # started the service twice.
+            # The finally below closes the port, and _with_port_borrowed's
+            # starts the service. Both used to be done here as well, so this
+            # path started the service twice.
             print(f"No hello from the board on {port} within 10 s.",
                   file=sys.stderr)
-            return 1
+            return 1, None
 
         # encode_checked, as every production writer is (CLAUDE.md): a line
         # over the board's limit is dropped whole and silently.
-        raw, why = protocol.encode_checked(protocol.edition(args.edition))
+        raw, why = protocol.encode_checked(msg)
         if raw is None:
             print(f"Not sent: {why}", file=sys.stderr)
-            return 1
+            return 1, None
         ser.write(raw)
         ser.flush()
         # Read back what the board says about it. The firmware prints one
         # line either way, and that line is the whole confirmation: a board
         # too old to know the message answers nothing, which is a different
         # outcome from a board that stored it.
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
             chunk = ser.readline()
             if not chunk:
@@ -6823,34 +7114,144 @@ def _stamp_edition(serial, port, args) -> int:
             text = chunk.decode("utf-8", "replace").strip()
             if text:
                 heard.append(text)
-            if "[cfg] edition" in text:
+            if any(a in text for a in answers):
                 break
     finally:
         ser.close()
 
-    said = [h for h in heard if "[cfg] edition" in h]
-    if said:
-        line = said[-1].split("[cfg] ", 1)[-1]
-        print(line)
-        # A refusal is not a success. The edition latches on the first stamp
-        # and the board declines every one after it (cfg_set_edition), so a
-        # unit that comes back down the line for a second pass has to fail
-        # here loudly rather than be boxed as whatever the label said.
-        if "refusing" in line:
-            print("This unit was stamped already. Clearing it means erasing"
-                  " the config partition\nover USB with the board in"
-                  " bootloader mode -- a factory operation, on purpose.",
-                  file=sys.stderr)
-            rc = 1
-        else:
-            rc = 0
-    else:
-        print(f"Sent edition={args.edition}, but the board did not confirm it."
-              "\nA board running firmware older than this feature ignores the"
-              " message.", file=sys.stderr)
-        rc = 1
+    said = [h for h in heard if any(a in h for a in answers)]
+    return None, (said[-1] if said else None)
 
-    return rc
+
+# Ten seconds, as SETTINGS_WAIT_S: the daemon listens PANEL_LISTEN_S (3 s)
+# for the board's answer, takes a request on its next serial-loop pass
+# (about 0.2 s), and holds a second request until the first is answered, so
+# ten covers two commands run together with room for a slow pass.
+PANEL_WAIT_S = 10
+
+
+def _set_panel(home, value, clock=time.monotonic, sleep=time.sleep) -> int:
+    """`blink config panel standard|alternate`: hand the choice to the
+    running daemon and report the one word it answers with.
+
+    Through the daemon, never the port (issue #23, review of 2026-11-25).
+    This used to stop the service, open the serial port and start the
+    service again, and the open's RTS pulse and the restarted daemon's own
+    open each reset the board -- under a command that said "no restart is
+    needed". A reset before ota_mark_healthy makes MCUboot revert a fresh
+    update, and the old-firmware advice below sent people to update and
+    then run this, which is exactly that. Now nothing here touches the port
+    or the service, so the board keeps running and so does the app.
+
+    The daemon matches the board's console line to a fixed word
+    (claude_usage_bridge.panel_answer); what is printed here is rebuilt from
+    that word and `value`, never from anything the board printed."""
+    from pc import private_file, settings_request
+    try:
+        rid = settings_request.write_panel_request(home, value)
+    except (OSError, private_file.NotPrivate) as e:
+        print(f"Could not leave the request for the app: {e}")
+        return 1
+    # Whether the request is settled: answered (the daemon took it, so the
+    # file under that name now could only be a second command's), or
+    # removed by the timeout below. Anything else that ends this function
+    # removes it in the finally (review of 2026-11-25): a Ctrl-C during the
+    # wait used to leave it in ~/.blink/private, and a daemon started days
+    # later took it and switched the board's display module long after the
+    # command was abandoned. take_panel_request also drops one older than
+    # PANEL_REQUEST_MAX_AGE_S, for the exits nothing here lives through.
+    settled = False
+    try:
+        start = clock()
+        while True:
+            try:
+                result = settings_request.read_panel_answer(home, rid)
+            except (OSError, private_file.NotPrivate) as e:
+                print(f"Could not read the app's answer: {e}")
+                return 1
+            if result is not None:
+                settled = True
+                break
+            if clock() - start >= PANEL_WAIT_S:
+                settled = True
+                try:
+                    untouched = private_file.remove_private(
+                        home, settings_request.PANEL_REQUEST_FILE)
+                except (OSError, private_file.NotPrivate):
+                    # NotPrivate too: it is not an OSError, and the timeout
+                    # message is the one thing this path owes the person.
+                    untouched = True
+                if untouched:
+                    print("The app is not running. Run blink install, or"
+                          " blink run in another terminal.")
+                else:
+                    print("The app did not answer. Try blink config panel"
+                          " again in a moment.")
+                return 1
+            sleep(0.2)
+    finally:
+        if not settled:
+            # Best effort, and never in place of the way out it is cleaning
+            # up after: a KeyboardInterrupt still reaches main() and leaves
+            # the process as every other Ctrl-C here does (cmd_settings).
+            try:
+                private_file.remove_private(
+                    home, settings_request.PANEL_REQUEST_FILE)
+            except (OSError, private_file.NotPrivate):
+                pass
+    return _said_panel(value, result)
+
+
+def _said_panel(value, result) -> int:
+    """What `blink config panel` prints for the daemon's answer, and its rc."""
+    if result == "set":
+        print(f"panel set to {value}")
+        print("The board saved it and is using it now; no restart is"
+              " needed.")
+        return 0
+    if result == "mismatch":
+        # Not a line this firmware prints for this message. Said plainly
+        # rather than read as a success, without echoing what it held.
+        print(f"Sent panel={value}, but the board answered with a"
+              " different panel.", file=sys.stderr)
+    elif result == "not_stored":
+        print("could not store the panel")
+        print("The board could not save the setting. Try again; if it keeps"
+              " failing, the board's storage needs a look.", file=sys.stderr)
+    elif result == "not_shown":
+        # A board that stored the choice but could not send the display its
+        # new MADCTL (firmware/src/panel.h, panel_handle_msg): before that
+        # answer existed the board printed "panel set" regardless, and the
+        # owner was told no restart was needed while the screen stayed
+        # mirrored. Saved, so the next boot shows it; not on the screen yet,
+        # so not a success. 1 rather than 0 because the owner has something
+        # to do.
+        print(f"panel saved as {value}, but not shown yet")
+        print("The board saved the setting but could not switch the screen"
+              " over. Unplug the board and plug it back in to show it.",
+              file=sys.stderr)
+    elif result == "unknown":
+        print("The board did not know that panel and ignored it.",
+              file=sys.stderr)
+    elif result == "silent":
+        # Safe advice now that this command no longer resets the board: an
+        # update followed by this cannot revert the update any more.
+        print(f"Sent panel={value}, but the board did not confirm it."
+              "\nA board running firmware older than this feature ignores the"
+              " setting. Update the board first, then run this again.",
+              file=sys.stderr)
+    elif result == "cable":
+        # The board takes this message from the USB link only (proto.c), and
+        # a daemon reaching it over WiFi does not send it at all.
+        print("The panel can only be set over the USB cable. Plug the board"
+              " into this computer and run this again.", file=sys.stderr)
+    elif result == "no_board":
+        print("No board is connected. Plug the board into this computer and"
+              " run this again.", file=sys.stderr)
+    else:   # not_sent: encode_checked refused the line
+        print("The app could not send the setting to the board.",
+              file=sys.stderr)
+    return 1
 
 
 # `blink config <setting> [on|off]`. One table, so the listing, the parser's
@@ -6894,16 +7295,51 @@ _CONFIG = {
     # on also clears why it went off by itself (see _clear_refresh_off).
     "usage-refresh": _Setting(
         usage_refresh.SETTING, usage_refresh.enabled,
-        "run Claude Code's own /usage now and then, to keep figures fresh"
-        " when it isn't running",
-        ("The bridge will run `claude -p /usage` about every 25 minutes when",
-         "nothing else has fresh figures and someone is at the computer. It",
-         "sends no messages and uses no quota."),
+        "run Claude Code's own /usage about every 10 minutes while you're at"
+        " the computer, and soon after each Claude Code turn ends",
+        ("The bridge will run `claude -p /usage` about every 10 minutes while",
+         "you're at the computer and nothing else has fresh figures, and soon",
+         "after each Claude Code turn ends unless its status line already",
+         "showed it. It sends no messages and uses no quota."),
         ("The bridge will not run Claude Code.",)),
+    # On unless turned off (desktop_chat_activity.DEFAULT_ON). The on-text
+    # says what is read because the watcher looks inside Desktop's own data
+    # folder, which holds the conversations: it lists and stats there, and
+    # of the analytics queue it uses only each event's name and time. "Uses",
+    # not "keeps": the queue is read through the Local Storage parser
+    # (pc/leveldb.py, _parse_cache), which holds whole parsed Local Storage
+    # files in the daemon's memory for the life of the process, up to 16
+    # files or 4 MB, account and conversation ids included (owner's review
+    # of the chat light, 2026-11-25). Nothing of it is written out, logged
+    # or sent; the on-text's promise is about what leaves the computer and
+    # what is looked at, and both still hold.
+    "desktop-chat-light": _Setting(
+        desktop_chat_activity.SETTING, desktop_chat_activity.config_state,
+        "light the activity dot while a Claude Desktop chat is answering"
+        " (best effort)",
+        ("The bridge will look at the names, sizes and times of Claude",
+         "Desktop's own files, and the name and time of each analytics",
+         "event. It reads no conversation, and nothing leaves the computer."),
+        ("The activity light comes only from Claude Code and Codex.",)),
 }
 
 
-def cmd_config(args) -> int:
+# The one setting kept on the board rather than in config.json (issue #23):
+# which display panel it has. Not in _CONFIG because nothing about it is
+# on/off or on this computer -- the board stores it, applies it at once, and
+# has no message that reports it back, so the computer can set it but never
+# read it. Saying so is better than a listing that shows a guess.
+PANEL_SETTING = "panel"
+_PANEL_WHAT = "which display panel the board has (stored on the board)"
+_PANEL_UNREAD = (
+    "panel: stored on the board; this computer cannot read it back.",
+    "Set it with: blink config panel standard  (or alternate)",
+    "Use alternate only if the picture on your board is mirrored or its"
+    " colours are wrong.",
+)
+
+
+def cmd_config(args, clock=time.monotonic, sleep=time.sleep) -> int:
     name = getattr(args, "setting", None)
     value = getattr(args, "value", None)
     home = blink_home()
@@ -6913,10 +7349,29 @@ def cmd_config(args) -> int:
         return "unreadable" if on is None else ("on" if on else "off")
 
     if name is None:
+        # The name column is as wide as the longest name plus two:
+        # "desktop-chat-light" is 18, and ran into the state at 14.
+        wide = max(len(n) for n in [*_CONFIG, PANEL_SETTING]) + 2
         for n, setting in _CONFIG.items():
             # 12 wide: "unreadable" is ten, and ran into the description.
-            print(f"{n:<14}{state(setting):<12}{setting.what}")
+            print(f"{n:<{wide}}{state(setting):<12}{setting.what}")
+        print(f"{PANEL_SETTING:<{wide}}{'on board':<12}{_PANEL_WHAT}")
         return 0
+    # One parser takes every setting's values, so each setting checks its
+    # own here, before anything is written.
+    if name == PANEL_SETTING:
+        if value is not None and value not in protocol.PANELS:
+            print("The panel setting takes standard or alternate.",
+                  file=sys.stderr)
+            return 1
+        if value is None:
+            for line in _PANEL_UNREAD:
+                print(line)
+            return 0
+        return _set_panel(home, value, clock=clock, sleep=sleep)
+    if value is not None and value not in ("on", "off"):
+        print(f"The {name} setting takes on or off.", file=sys.stderr)
+        return 1
     setting = _CONFIG[name]
     if value is not None:
         try:
@@ -7227,6 +7682,97 @@ def cmd_settings(args, opener=None, clock=time.monotonic,
     return 0
 
 
+def cmd_support(_args) -> int:
+    """Write a redacted support bundle and say what went into it (#20).
+
+    Reads only: `blink status` (run here, with its output captured), the
+    tail of bridge.log and the versions. It never stops, starts or restarts
+    the service (an owner runs this when the panel looks wrong, and a
+    restart would change what support is shown) and it opens no serial
+    port, which the running daemon holds. Every line of every file is cut
+    by pc/support.py's phrase lists; see its docstring.
+    """
+    import io
+    import platform
+    from pc import support
+
+    home = _home()
+    buf = io.StringIO()
+    status_dropped = 0
+    try:
+        # wire=False: the Wire row is the usage message itself.
+        with contextlib.redirect_stdout(buf):
+            cmd_status(argparse.Namespace(wire=False))
+        status_text, status_dropped = support.status_rows(buf.getvalue())
+    except Exception as e:
+        # The type alone: an exception's message can carry what it was
+        # reading, and the rows printed before it are not trusted half-way.
+        status_text = f"blink status could not run ({type(e).__name__})\n"
+
+    # Every version is asked for here, never read back out of the captured
+    # status: a value printed there can hold a line break, and "App
+    # 42.17.93" on a line of its own was once copied in as the app's
+    # version. The firmware's is the one the daemon wrote down at the
+    # board's last hello (board.json); asking the board would mean opening
+    # the port. The port and board id beside it in that file are not read.
+    firmware = claude = service = "unknown"
+    try:
+        from claude_usage_bridge import remembered_board
+        firmware = remembered_board(blink_home()).get("fw")
+        claude = ".".join(str(n) for n in claude_version()[1] or ())
+        service = "not checked" if _skip_service() else backend().status()
+    except Exception:
+        pass
+    # platform.system() and machine() only: platform.platform() carries the
+    # kernel build and node() is the computer's name.
+    field = support.system_field
+    system_text = "\n".join((
+        field("App version", RELEASE_VERSION),
+        field("Firmware", firmware),
+        field("Claude Code", claude),
+        field("Python", platform.python_version()),
+        field("System", platform.system(), support.SYSTEMS),
+        field("Machine", platform.machine(), support.MACHINES),
+        field("Frozen", "yes" if getattr(sys, "frozen", False) else "no",
+              ("yes", "no")),
+        "Service     " + support.keep_phrase(
+            str(service), support.STATUS_PHRASES["Bridge"]))) + "\n"
+
+    lines, dropped, found = support.log_tail(blink_home())
+    # The Desktop, where an owner will find it. It can be missing (a
+    # server, a redirected Desktop we could not find) or refuse the write:
+    # macOS does when Terminal was denied access to the Desktop folder, and
+    # that was a traceback here. Either way the file goes in ~/.blink.
+    desktop = support.desktop_dir(home)
+    path = None
+    for out_dir in (desktop, blink_home()) if desktop else (blink_home(),):
+        try:
+            path = support.build_bundle(out_dir, status_text, system_text,
+                                        lines, dropped + status_dropped)
+            break
+        except OSError as e:
+            failed = type(e).__name__
+    if path is None:
+        print(f"Could not write the support file ({failed}).")
+        return 1
+
+    print("Collected   blink status")
+    print("Collected   system info")
+    print("Collected   bridge.log (redacted)" if found
+          else "Skipped     bridge.log (none yet)")
+    print(f"Wrote       {support.show_path(path, home)}")
+    if out_dir != desktop:
+        # ~/.blink is hidden, and an owner who is not technical will not
+        # find it by looking, so say where the file is in full.
+        print("\nThe Desktop folder could not be used, so the file is in the\n"
+              "hidden Blink folder instead. Its full location is:\n"
+              f"            {path}")
+    print("\nSend this file to support.\n"
+          "Open it first to see what is inside; email it to"
+          " support@blink-buddy.com.")
+    return 0
+
+
 def cmd_run(args) -> int:
     """The daemon. This is what the login service starts.
 
@@ -7309,10 +7855,19 @@ def main(argv=None) -> int:
     config_p = sub.add_parser(
         "config",
         help="Show or change a setting (blink config status-page on)")
-    config_p.add_argument("setting", nargs="?", choices=list(_CONFIG),
+    config_p.add_argument("setting", nargs="?",
+                          choices=list(_CONFIG) + [PANEL_SETTING],
                           help="Which setting; omit to list them all")
-    config_p.add_argument("value", nargs="?", choices=["on", "off"],
-                          help="Turn it on or off; omit to show it")
+    # Every setting's values in one list; cmd_config checks which go with
+    # which, so `config panel on` is a plain sentence rather than a usage
+    # dump from argparse.
+    config_p.add_argument("value", nargs="?",
+                          choices=["on", "off"] + list(protocol.PANELS),
+                          help="on or off (panel: standard or alternate);"
+                               " omit to show it")
+    # No --port or --baud: `config panel` goes through the running app,
+    # which already holds the port (_set_panel), so flags naming one would
+    # do nothing and say otherwise.
     theme_p = sub.add_parser(
         "theme",
         help="Change the board's colours (blink theme opens the builder)")
@@ -7329,6 +7884,8 @@ def main(argv=None) -> int:
     settings_p.add_argument("panel", nargs="?",
                             choices=["look", "connect", "board"],
                             help="Which panel to open (default: connect)")
+    sub.add_parser("support",
+                   help="Collect a redacted file to send to support")
     run_p = sub.add_parser("run", help="Run the bridge in the foreground")
     run_p.add_argument("--port", default=None,
                        help="Serial port (default: find the board)")
@@ -7351,6 +7908,7 @@ def main(argv=None) -> int:
         "config": cmd_config,
         "theme": cmd_theme,
         "settings": cmd_settings,
+        "support": cmd_support,
         "run": cmd_run,
     }[args.cmd](args)
 

@@ -2219,3 +2219,820 @@ def test_switch_on_is_a_fresh_start(tmp_path):
     usage_refresh.switch_on(bh, str(tmp_path))
     st = usage_refresh.load_state(bh)
     assert st.off_reason == "" and st.fails == 0 and st.cleared_at
+
+
+# --- a run after each Claude Code turn ---------------------------------------
+#
+# Stop / StopFailure / <sid>.ended -> scan_stops -> poke -> POKE_DELAY_S later
+# the same zero-cost /usage, past REFRESH_AFTER_S and the idle reading, never
+# past a source that reported since the Stop, under one POKE_MIN_S floor for
+# every session.
+
+def _poke_runner(home, runs, fetched=lambda: NOW + 1000):
+    """A runner that answers like a logged-in /usage and moves the cache."""
+    def runner(argv, **kw):
+        runs.append(argv)
+        _write_config(home, fetched())
+        return subprocess.CompletedProcess(argv, 0, ZERO.encode(), b"")
+    return runner
+
+
+def _poke_watch(tmp_path, monkeypatch, **kw):
+    """A watch whose cache is fresh (so the plain timer is not due), with no
+    other source, a counting fake claude, and the scan pointed at its state
+    folder as a tick with the setting on leaves it."""
+    home = pathlib.Path(os.environ["HOME"])
+    _write_config(home, NOW - 30)
+    runs = []
+    kw.setdefault("other", None)
+    kw.setdefault("idle_s", 5.0)
+    t = _Watch(tmp_path, monkeypatch, runner=_poke_runner(home, runs), **kw)
+    monkeypatch.setattr(ur, "find_claude", lambda h: "/x/claude")
+    t.w._scan_dir = t.w._home().state_dir
+    return t, runs
+
+
+def _set_state(t, **kw):
+    save_state(str(t.blink), State(**kw))
+
+
+def _state_dir(t):
+    d = pathlib.Path(t.w._home().state_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _slot(t, sid, event, at):
+    (_state_dir(t) / f"{sid}.state").write_text(
+        json.dumps({"event": event, "t": at}))
+
+
+# poke_due, pure
+
+def _poke_due(**over):
+    kw = dict(enabled=True, native=True, board_alive=True,
+              state=State(last_run_at=NOW - ur.POKE_MIN_S),
+              poke_at=NOW - ur.POKE_DELAY_S, other_at=None,
+              idle_s=60.0, cache_at=NOW)
+    kw.update(over)
+    return ur.poke_due(NOW, **kw)
+
+
+def test_poke_due_waits_the_delay_after_the_stop():
+    assert _poke_due(poke_at=NOW - ur.POKE_DELAY_S + 1) is False
+    assert _poke_due(poke_at=NOW - ur.POKE_DELAY_S) is True
+
+
+def test_poke_due_holds_the_floor_and_runs_at_120_s():
+    assert _poke_due(state=State(last_run_at=NOW - ur.POKE_MIN_S + 1)) is False
+    assert _poke_due(state=State(last_run_at=NOW - ur.POKE_MIN_S)) is True
+    assert ur.POKE_MIN_S == 120
+
+
+def test_poke_due_waits_an_hour_in_the_failure_backoff():
+    hourly = dict(fails=ur.BACKOFF_AFTER, failing_since=NOW - 7200)
+    assert _poke_due(state=State(last_run_at=NOW - ur.POKE_MIN_S,
+                                 **hourly)) is False
+    assert _poke_due(state=State(last_run_at=NOW - ur.BACKOFF_S + 1,
+                                 **hourly)) is False
+    assert _poke_due(state=State(last_run_at=NOW - ur.BACKOFF_S,
+                                 **hourly)) is True
+
+
+@pytest.mark.parametrize("over", [
+    {"enabled": False},
+    {"native": False},
+    {"board_alive": False},
+    {"state": State(last_run_at=NOW - 3600, off_reason="cost")},
+    {"state": State(last_run_at=NOW - 3600, off_reason="failing")},
+], ids=lambda o: next(iter(o)))
+def test_poke_due_keeps_every_other_guard(over):
+    assert _poke_due(**over) is False
+
+
+def test_poke_due_ignores_a_fresh_cache_and_an_idle_desk():
+    assert _poke_due(cache_at=NOW, idle_s=float(ur.IDLE_LIMIT_S * 10)) is True
+    assert _poke_due(idle_s=None) is True
+
+
+def test_poke_due_skips_when_another_source_reported_since_the_stop():
+    stop = NOW - ur.POKE_DELAY_S
+    assert _poke_due(poke_at=stop, other_at=stop) is False
+    assert _poke_due(poke_at=stop, other_at=stop + 2) is False
+    # The redraw for the turn's last message, a moment before its Stop.
+    assert _poke_due(poke_at=stop,
+                     other_at=stop - ur.POKE_SOURCE_SLACK_S) is False
+    # A source from before the turn ended does not show the turn.
+    assert _poke_due(poke_at=stop,
+                     other_at=stop - ur.POKE_SOURCE_SLACK_S - 1) is True
+    assert _poke_due(poke_at=stop, other_at=NOW - ur.FRESH_SOURCE_S) is True
+
+
+def test_poke_due_honours_a_later_due_time():
+    assert _poke_due(due_at=NOW + 1) is False
+    assert _poke_due(due_at=NOW) is True
+
+
+# The watch: a pending run
+
+def test_a_ripe_poke_runs_once_and_a_second_inside_the_floor_does_not(
+        tmp_path, monkeypatch, capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _set_state(t, last_run_at=NOW - 3600)
+    t.w.tick_once()
+    assert runs == []                    # the plain timer is not due
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1 and runs[0][1:3] == ["-p", "/usage"]
+    assert t.state().last_run_at == NOW and t.state().fails == 0
+    assert capsys.readouterr().err.splitlines() == ["usage refresh ran"]
+    t.clock[0] = NOW + 60
+    t.w.poke(NOW + 50)
+    t.w.tick_once()
+    assert len(runs) == 1
+    # Held for the floor, then it runs once.
+    t.clock[0] = NOW + ur.POKE_MIN_S
+    t.w.tick_once()
+    assert len(runs) == 2
+
+
+def test_the_poke_is_cleared_by_its_run(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1 and t.w._pending is None
+    t.clock[0] = NOW + ur.POKE_MIN_S + 1          # inside POKE_TTL_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_failed_run_clears_the_poke_before_the_ttl(tmp_path, monkeypatch,
+                                                     capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+
+    def failing(argv, **kw):
+        runs.append(argv)
+        return subprocess.CompletedProcess(argv, 1, b"", b"")
+    t.w._runner = failing
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1 and t.state().fails == 1
+    assert t.w._pending is None
+    # Past the floor, well inside POKE_TTL_S of the Stop: nothing again.
+    t.clock[0] = NOW + ur.POKE_MIN_S + 10
+    assert NOW + ur.POKE_MIN_S + 10 - (NOW - ur.POKE_DELAY_S) < ur.POKE_TTL_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_poke_that_finds_no_claude_is_spent(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    monkeypatch.setattr(ur, "find_claude", lambda h: None)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert t.w._pending is None
+    monkeypatch.setattr(ur, "find_claude", lambda h: "/x/claude")
+    t.clock[0] = NOW + 30
+    t.w.tick_once()
+    assert runs == []
+
+
+def test_a_poke_that_arrives_during_a_run_stays_pending(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    inner = t.w._runner
+
+    def during(argv, **kw):
+        r = inner(argv, **kw)
+        t.w.poke(t.clock[0])
+        return r
+    t.w._runner = during
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1 and t.w._pending is not None
+    t.clock[0] = NOW + ur.POKE_MIN_S
+    t.w.tick_once()
+    assert len(runs) == 2
+
+
+def test_a_burst_of_stops_does_not_postpone_the_run(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.poke(NOW)
+    for i in range(1, 5):                 # a Stop every 2 s
+        t.clock[0] = NOW + 2 * i
+        t.w.poke(NOW + 2 * i)
+    t.clock[0] = NOW + ur.POKE_DELAY_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_poke_is_skipped_when_a_status_line_reported_after_the_stop(
+        tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.other[0] = NOW - 2                  # rendered after the turn ended
+    t.w.tick_once()
+    assert runs == [] and t.w._pending is None
+
+
+def test_a_poke_is_skipped_for_a_redraw_just_before_the_stop(tmp_path,
+                                                             monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.other[0] = NOW - ur.POKE_DELAY_S - 1
+    t.w.tick_once()
+    assert runs == [] and t.w._pending is None
+
+
+def test_a_source_from_before_the_stop_does_not_hold_it(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch, other=NOW - 60)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_poke_with_an_off_reason_does_not_run(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _set_state(t, off_reason="cost", last_run_at=NOW - 3600)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert runs == []
+
+
+def test_a_poke_in_the_failure_backoff_does_not_run(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _set_state(t, fails=ur.BACKOFF_AFTER, failing_since=NOW - 1000,
+               last_run_at=NOW - 600)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert runs == []
+    # An hour after the last run, a pending run may go. The cache is kept
+    # younger than REFRESH_AFTER_S, so the plain timer could not be what ran.
+    later = NOW - 600 + ur.BACKOFF_S
+    t.clock[0] = later
+    _write_config(t.home, later - 60)
+    t.w.poke(later - ur.POKE_DELAY_S)
+    assert not ur.due(later, enabled=True, native=True, board_alive=True,
+                      idle_s=5.0, cache_at=later - 60, other_at=None,
+                      state=t.state())
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+@pytest.mark.parametrize("what", ["disabled", "no board", "wsl", "too old"])
+def test_a_poke_keeps_the_other_guards(tmp_path, monkeypatch, what):
+    from pc import claude_home
+    kw = {"home_kind": claude_home.WSL} if what == "wsl" else {}
+    t, runs = _poke_watch(tmp_path, monkeypatch, **kw)
+    if what == "disabled":
+        t.enabled[0] = False
+    if what == "no board":
+        t.alive[0] = False
+    if what == "too old":
+        monkeypatch.setattr(ur, "too_old", lambda exe, *a, **k: True)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert runs == []
+
+
+def test_a_wsl_home_never_runs_on_a_poke(tmp_path, monkeypatch):
+    from pc import claude_home
+    t, runs = _poke_watch(tmp_path, monkeypatch, home_kind=claude_home.WSL)
+    _slot(t, "w1", "Stop", NOW - ur.POKE_DELAY_S)
+    for _ in range(3):
+        t.w.tick_once()
+        t.w.scan_stops()
+        t.clock[0] += ur.POKE_MIN_S
+        t.w.poke(t.clock[0] - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert runs == [] and t.w._scan_dir is None
+
+
+def test_a_cost_answer_on_a_poked_run_turns_the_setting_off(tmp_path,
+                                                           monkeypatch):
+    from pc import user_config
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    user_config.put(str(t.blink), ur.SETTING, True)
+    costly = json.loads(ZERO)
+    costly.update(num_turns=1, total_cost_usd=0.02)
+
+    def runner(argv, **kw):
+        runs.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps(costly).encode(), b"")
+    t.w._runner = runner
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert t.state().off_reason == "cost"
+    assert user_config.load(str(t.blink))[ur.SETTING] is False
+    t.clock[0] = NOW + 1000
+    t.w.poke(t.clock[0] - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_pending_run_that_expires_says_so_once(tmp_path, monkeypatch,
+                                                 capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch, alive=False)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    t.clock[0] = NOW + ur.POKE_TTL_S + 1
+    t.w.tick_once()
+    assert runs == [] and t.w._pending is None
+    t.w.poke(t.clock[0])
+    t.clock[0] += ur.POKE_TTL_S + ur.POKE_DELAY_S + 1
+    t.w.tick_once()
+    assert capsys.readouterr().err.splitlines() == [
+        "usage refresh skipped (turn not refreshed in time)"]
+
+
+# Away from the desk
+
+def test_a_turn_with_nobody_at_the_desk_still_refreshes(tmp_path,
+                                                        monkeypatch):
+    # Hours idle, no other source fresh, the plain timer held by the idle
+    # gate: a turn that ends (an unattended session) still moves the dial.
+    t, runs = _poke_watch(tmp_path, monkeypatch,
+                          idle_s=float(ur.IDLE_LIMIT_S * 8), other=None)
+    _write_config(t.home, NOW - 3600)     # stale: the timer would want to run
+    t.w.tick_once()
+    assert runs == []                     # ...and the idle gate holds it
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1
+    # Not counted as someone at the computer: the board is not kept awake
+    # by it, and the timer stays idle-gated after it.
+    assert t.w.activity_for(NOW + 1000) is None
+    assert t.state().proven_start is None
+    t.clock[0] = NOW + 2 * ur.REFRESH_AFTER_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_poked_run_at_the_desk_counts_as_someone_there(tmp_path,
+                                                         monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch, idle_s=60.0)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1
+    assert t.w.activity_for(NOW + 1000) == NOW
+
+
+def test_a_poked_run_with_no_idle_reading_is_not_proven(tmp_path,
+                                                        monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch, idle_s=None)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1
+    assert t.w.activity_for(NOW + 1000) is None
+
+
+# Claude Code's /usage reuse window
+
+def _unmoved_runner(runs):
+    """A runner that answers a zero-cost success and leaves the cache."""
+    def runner(argv, **kw):
+        runs.append(argv)
+        return subprocess.CompletedProcess(argv, 0, ZERO.encode(), b"")
+    return runner
+
+
+def test_an_unmoved_young_cache_is_inconclusive_not_a_failure(
+        tmp_path, monkeypatch, capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w._runner = _unmoved_runner(runs)
+    _set_state(t, fails=1, failing_since=NOW - 900, last_run_at=NOW - 900)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    s = t.state()
+    assert len(runs) == 1
+    assert s.fails == 1 and s.failing_since == NOW - 900   # neither counted
+    assert s.last_run_at == NOW                            # nor reset
+    assert capsys.readouterr().err.splitlines() == [
+        "usage refresh skipped (answer reused)"]
+
+
+def test_three_reused_answers_in_a_row_do_not_start_the_backoff(
+        tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w._runner = _unmoved_runner(runs)
+    for i in range(3):
+        now = NOW + i * ur.POKE_MIN_S
+        t.clock[0] = now
+        _write_config(t.home, now - 60)   # a minute old each time
+        t.w._pending = None
+        t.w.poke(now - ur.POKE_DELAY_S)
+        t.w.tick_once()
+    assert len(runs) == 3
+    assert t.state().fails == 0
+    assert ur.spacing(t.state()) == ur.REFRESH_AFTER_S
+
+
+def test_a_reused_answer_is_tried_once_more_when_the_cache_is_old_enough(
+        tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _write_config(t.home, NOW - 60)
+    unmoved = _unmoved_runner(runs)
+    t.w._runner = unmoved
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert len(runs) == 1
+    again = NOW - 60 + ur.USAGE_REUSE_S
+    t.clock[0] = again - 1
+    t.w.tick_once()
+    assert len(runs) == 1                 # not before the window
+    t.clock[0] = again
+    t.w.tick_once()
+    assert len(runs) == 2                 # once, at the window
+    t.clock[0] = again + ur.POKE_MIN_S
+    t.w.tick_once()
+    assert len(runs) == 2                 # and only once
+
+
+def test_a_retry_for_a_reused_answer_outlives_the_stops_ttl(tmp_path,
+                                                          monkeypatch,
+                                                          capsys):
+    # A run at L, a Stop at L+5. The run held by the floor goes at L+120 and
+    # Claude Code answers from its reuse window (the cache, fetched about
+    # L+10, is not rewritten), so the retry is due at L+10+USAGE_REUSE_S =
+    # L+310: after Stop + POKE_TTL_S = L+305. It must still run, and the
+    # expiry line must not be said.
+    L = NOW
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _set_state(t, last_run_at=L)
+    _write_config(t.home, L + 10)
+    t.clock[0] = L + 5
+    t.w.poke(L + 5)
+    assert L + 5 + ur.POKE_TTL_S < L + 10 + ur.USAGE_REUSE_S
+
+    answers = []
+
+    def runner(argv, **kw):
+        runs.append(argv)
+        if len(runs) > 1:               # the retry: the cache is old enough
+            _write_config(t.home, t.clock[0])
+        answers.append(1)
+        return subprocess.CompletedProcess(argv, 0, ZERO.encode(), b"")
+    t.w._runner = runner
+    for now in range(int(L) + 6, int(L) + 121):
+        t.clock[0] = float(now)
+        t.w.tick_once()
+    assert len(runs) == 1               # at L+120, not before, and reused
+    assert t.state().fails == 0 and t.w._pending is not None
+    assert t.w._pending.due == L + 10 + ur.USAGE_REUSE_S
+    capsys.readouterr()
+    for now in range(int(L) + 121, int(L) + 10 + ur.USAGE_REUSE_S):
+        t.clock[0] = float(now)
+        t.w.tick_once()
+    assert len(runs) == 1               # not before the cache is 5 min old
+    t.clock[0] = L + 10 + ur.USAGE_REUSE_S
+    t.w.tick_once()
+    assert len(runs) == 2
+    err = capsys.readouterr().err
+    assert "turn not refreshed in time" not in err
+    assert err.splitlines() == ["usage refresh ran"]
+    assert t.w._pending is None and t.state().fails == 0
+
+
+def test_a_retry_that_is_never_answered_still_expires(tmp_path, monkeypatch,
+                                                      capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch, alive=False)
+    t.w.poke(NOW)
+    t.w._pending.due = NOW + 400
+    t.clock[0] = NOW + 400 + ur.POKE_TTL_S
+    t.w.tick_once()
+    assert t.w._pending is not None      # still inside the TTL from due
+    t.clock[0] += 1
+    t.w.tick_once()
+    assert t.w._pending is None and runs == []
+    assert capsys.readouterr().err.splitlines() == [
+        "usage refresh skipped (turn not refreshed in time)"]
+
+
+def test_an_unmoved_old_cache_is_still_a_failure(tmp_path, monkeypatch,
+                                                 capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _write_config(t.home, NOW - ur.USAGE_REUSE_S - 1)
+    t.w._runner = _unmoved_runner(runs)
+    t.w.poke(NOW - ur.POKE_DELAY_S)
+    t.w.tick_once()
+    assert t.state().fails == 1
+    assert capsys.readouterr().err.splitlines() == [
+        "usage refresh failed (no cache written)"]
+
+
+# Seeing the turns: every session, one floor
+
+def test_the_first_scan_is_a_baseline_and_pokes_nothing(tmp_path,
+                                                        monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _slot(t, "s1", "Stop", NOW - 10)
+    t.w.scan_stops()
+    assert t.w._pending is None
+    t.clock[0] += 60
+    t.w.tick_once()
+    assert runs == []
+
+
+def test_a_new_stop_pokes_and_an_unchanged_one_does_not_again(tmp_path,
+                                                              monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.scan_stops()
+    _slot(t, "s1", "Stop", NOW)
+    t.w.scan_stops()
+    assert t.w._pending is not None and t.w._pending.last == NOW
+    t.clock[0] = NOW + ur.POKE_DELAY_S
+    t.w.tick_once()
+    assert len(runs) == 1
+    t.clock[0] = NOW + ur.POKE_MIN_S + 10
+    t.w.scan_stops()                      # the same slot, unchanged
+    assert t.w._pending is None
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_stop_failure_pokes_as_a_stop_does(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.scan_stops()
+    # The exact string the shim writes: $1 of the StopFailure hook, which
+    # pc/install_hooks registers.
+    from pc import install_hooks
+    assert "StopFailure" in [e for e, _ in install_hooks.HOOK_EVENTS]
+    _slot(t, "s1", "StopFailure", NOW)
+    t.w.scan_stops()
+    t.clock[0] = NOW + ur.POKE_DELAY_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_session_that_ended_pokes(tmp_path, monkeypatch):
+    # `claude -p` ends its session right after Stop and the shim removes the
+    # slot, leaving only <sid>.ended (SessionEnd).
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.scan_stops()
+    p = _state_dir(t) / "p1.ended"
+    p.write_text("")
+    os.utime(p, (NOW, NOW))
+    t.w.scan_stops()
+    t.clock[0] = NOW + ur.POKE_DELAY_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse",
+                                   "PostToolUse", "Notification",
+                                   "SessionStart", "Interrupt"])
+def test_other_events_do_not_poke(tmp_path, monkeypatch, event):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.scan_stops()
+    _slot(t, "s1", event, NOW)
+    t.w.scan_stops()
+    assert t.w._pending is None
+
+
+def test_a_stop_older_than_the_ttl_does_not_poke(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.scan_stops()
+    _slot(t, "old", "Stop", NOW - ur.POKE_TTL_S - 1)
+    t.w.scan_stops()
+    assert t.w._pending is None
+
+
+def test_codex_slots_are_not_looked_at(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.scan_stops()
+    codex = _state_dir(t).parent / "state-codex"
+    codex.mkdir()
+    (codex / "x1.state").write_text(json.dumps({"event": "Stop", "t": NOW}))
+    t.w.scan_stops()
+    assert t.w._pending is None
+
+
+def test_the_scan_skips_junk_and_still_sees_the_good_stop(tmp_path,
+                                                          monkeypatch, capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w.scan_stops()
+    d = _state_dir(t)
+    (d / "j1.state").write_text('{"event":"Stop","t":')       # half written
+    (d / "j2.state").write_text("[]")
+    (d / "j3.state").write_text('{"event":"Stop","t":"x"}')
+    (d / "j4.state").write_text('{"event":"Stop","t":NaN}')
+    (d / "j5.state").write_text('{"event":"Stop","t":1' + "0" * 400 + "}")
+    (d / "j6.state").write_text('{"event":"Stop"}')
+    (d / "j7.state").write_bytes(b"\xff\xfe")
+    (d / "dir.state").mkdir()
+    _slot(t, "good", "Stop", NOW)
+    t.w.scan_stops()
+    assert capsys.readouterr().err == ""
+    t.clock[0] = NOW + ur.POKE_DELAY_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_several_sessions_stopping_at_once_give_one_run(tmp_path,
+                                                        monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    _set_state(t, last_run_at=NOW - 3600)
+    t.w.scan_stops()
+    for sid in ("a1", "b2", "c3"):
+        _slot(t, sid, "Stop", NOW)
+    t.w.scan_stops()
+    t.clock[0] = NOW + ur.POKE_DELAY_S
+    t.w.tick_once()
+    assert len(runs) == 1
+    # All three again inside the floor: one pending run, not three.
+    t.clock[0] = NOW + 30
+    for sid in ("a1", "b2", "c3"):
+        _slot(t, sid, "Stop", NOW + 30)
+    t.w.scan_stops()
+    t.clock[0] = NOW + 40
+    t.w.tick_once()
+    assert len(runs) == 1
+    t.clock[0] = NOW + ur.POKE_DELAY_S + ur.POKE_MIN_S
+    t.w.tick_once()
+    assert len(runs) == 2
+    t.clock[0] += 30
+    t.w.tick_once()
+    assert len(runs) == 2
+
+
+def test_a_missing_state_folder_does_not_raise(tmp_path, monkeypatch, capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    assert not pathlib.Path(t.w._scan_dir).exists()
+    t.w.scan_stops()
+    t.w.scan_stops()
+    assert capsys.readouterr().err == "" and t.w._pending is None
+
+
+def test_the_first_stop_after_the_state_folder_appears_pokes(tmp_path,
+                                                             monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    assert not pathlib.Path(t.w._scan_dir).exists()
+    t.w.scan_stops()                      # no folder yet: an empty baseline
+    _slot(t, "first", "Stop", NOW)        # makes the folder
+    t.w.scan_stops()
+    t.clock[0] = NOW + ur.POKE_DELAY_S
+    t.w.tick_once()
+    assert len(runs) == 1
+
+
+def test_a_scan_that_breaks_says_so(tmp_path, monkeypatch, capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+
+    def broken(path):
+        raise MemoryError("x")
+    monkeypatch.setattr(ur.os, "listdir", broken)
+    t.w.scan_stops()
+    t.w.scan_stops()
+    assert capsys.readouterr().err.splitlines() == [
+        "usage refresh failed (MemoryError)"]
+
+
+def test_nothing_is_scanned_while_the_setting_is_off(tmp_path, monkeypatch):
+    t, runs = _Watch(tmp_path, monkeypatch, enabled=False), []
+    _write_config(t.home, NOW - 30)
+    t.w.tick_once()
+    assert t.w._scan_dir is None
+    listed = []
+    real = os.listdir
+    monkeypatch.setattr(ur.os, "listdir",
+                        lambda p: listed.append(p) or real(p))
+    t.w.scan_stops()
+    assert listed == []
+    # Turned on: the next tick points the scan at the folder, and the
+    # first look is a fresh baseline.
+    t.enabled[0] = True
+    t.w.tick_once()
+    assert t.w._scan_dir is not None
+    t.w.scan_stops()
+    assert t.w._stops_seen == {}
+
+
+# The thread's loop
+
+class _Loop:
+    """_loop_once driven on a simulated clock: wall and monotonic move
+    together, one POKE_SCAN_S per pass, and every tick is counted."""
+
+    def __init__(self, t):
+        self.t, self.ticks, self.mono = t, 0, [0.0]
+        self.clock = [0.0]
+        t.w._mono = lambda: self.mono[0]
+        real = t.w.tick_once
+
+        def counted():
+            self.ticks += 1
+            real()
+        t.w.tick_once = counted
+
+    def run(self, seconds):
+        for _ in range(int(seconds / ur.POKE_SCAN_S)):
+            self.t.w._loop_once(self.clock)
+            self.mono[0] += ur.POKE_SCAN_S
+            self.t.clock[0] += ur.POKE_SCAN_S
+
+
+def test_the_loop_ticks_on_the_timer_and_runs_a_turn(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.w._scan_dir = None                  # as a fresh daemon starts
+    loop = _Loop(t)
+    loop.run(2)                           # first tick turns the scan on
+    assert loop.ticks == 1 and t.w._scan_dir is not None
+    _slot(t, "s1", "Stop", t.clock[0])
+    loop.run(10)
+    assert len(runs) == 1
+
+
+def test_one_stop_with_the_board_away_makes_a_handful_of_ticks(tmp_path,
+                                                               monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch, alive=False)
+    loop = _Loop(t)
+    loop.run(2)
+    _slot(t, "s1", "Stop", t.clock[0])
+    before = loop.ticks
+    loop.run(300)
+    assert runs == []
+    # The timer's 5 and a look every POKE_RETRY_S, not one a second.
+    assert loop.ticks - before <= 300 / ur.TICK_S + 300 / ur.POKE_RETRY_S + 1
+
+
+def test_one_stop_with_the_setting_off_makes_only_the_timer_ticks(
+        tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    t.enabled[0] = False
+    loop = _Loop(t)
+    loop.run(2)
+    _slot(t, "s1", "Stop", t.clock[0])
+    before = loop.ticks
+    loop.run(300)
+    assert runs == [] and t.w._pending is None
+    assert loop.ticks - before <= 300 / ur.TICK_S + 1
+
+
+def test_an_exception_in_the_loop_does_not_end_it(tmp_path, monkeypatch,
+                                                  capsys):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    loop = _Loop(t)
+    t.w._poke_ready = lambda now: 1 / 0
+    loop.run(3)
+    assert "usage refresh failed (ZeroDivisionError)" in (
+        capsys.readouterr().err.splitlines())
+    del t.w._poke_ready
+    _slot(t, "s1", "Stop", t.clock[0])
+    loop.run(10)
+    assert len(runs) == 1
+
+
+def test_run_passes_then_sleeps_the_scan_interval(tmp_path, monkeypatch):
+    t, runs = _poke_watch(tmp_path, monkeypatch)
+    calls = []
+
+    class Stop(Exception):
+        pass
+
+    def sleep(s):
+        calls.append(("sleep", s))
+        if len(calls) >= 6:
+            raise Stop
+    real = t.w._loop_once
+    t.w._loop_once = lambda clock: (calls.append(("pass", None)),
+                                    real(clock))
+    t.w._sleep = sleep
+    with pytest.raises(Stop):
+        t.w._run()
+    assert calls == [("pass", None), ("sleep", ur.POKE_SCAN_S)] * 3
+
+
+# BLINK's own run is never a turn
+
+def test_the_refresh_run_switches_hooks_off_and_marks_itself(tmp_path):
+    argv = command("/x/claude")
+    assert argv[argv.index("--settings") + 1] == '{"disableAllHooks":true}'
+    seen = {}
+
+    def runner(argv, **kw):
+        seen.update(kw.get("env") or {})
+        return subprocess.CompletedProcess(argv, 0, ZERO.encode(), b"")
+    run_once("/x/claude", str(tmp_path / "blink"), runner=runner)
+    assert seen.get("BLINK_REFRESH") == "1"
+
+
+@pytest.mark.skipif(WIN, reason="the shim is POSIX sh")
+def test_the_hook_shim_writes_nothing_for_the_refresh_run(tmp_path):
+    shim = pathlib.Path(__file__).resolve().parents[2] / "tools" / (
+        "blink-hook.sh")
+    home = tmp_path / "h"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), BLINK_REFRESH="1")
+    r = subprocess.run(["sh", str(shim), "Stop"], env=env,
+                       input=b'{"session_id":"abc"}', capture_output=True,
+                       timeout=20)
+    assert r.returncode == 0 and r.stdout == b""
+    assert not (home / ".blink" / "state").exists()
+    env.pop("BLINK_REFRESH")
+    for event in ("Stop", "StopFailure"):
+        subprocess.run(["sh", str(shim), event], env=env,
+                       input=b'{"session_id":"abc"}', capture_output=True,
+                       timeout=20)
+        doc = json.loads((home / ".blink" / "state" / "abc.state")
+                         .read_text())
+        assert doc["event"] == event
